@@ -1,0 +1,15 @@
+[package]
+name = "obtineo"
+version = "0.1.0"
+edition = "2021"
+description = "A cross-platform TUI for keeping desktop applications up to date"
+license = "MIT"
+
+[dependencies]
+crossterm = "0.28"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ureq = { version = "2.12", features = ["json"] }
+url = "2"

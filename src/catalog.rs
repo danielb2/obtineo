@@ -1,0 +1,204 @@
+use crate::model::Catalog;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const CONFIG_DIR_VARIABLE: &str = "OBTINEO_CONFIG_DIR";
+pub const DATA_DIR_VARIABLE: &str = "OBTINEO_DATA_DIR";
+
+pub fn config_dir() -> PathBuf {
+    if let Some(value) = std::env::var_os(CONFIG_DIR_VARIABLE) {
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    // Preserve the old test/development override for both locations.
+    if let Some(value) = std::env::var_os(DATA_DIR_VARIABLE) {
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    default_config_dir()
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Some(value) = std::env::var_os(DATA_DIR_VARIABLE) {
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    default_data_dir()
+}
+
+pub fn catalog_path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+fn legacy_catalog_path() -> PathBuf {
+    config_dir().join("catalog.json")
+}
+
+pub fn download_dir() -> PathBuf {
+    data_dir().join("downloads")
+}
+
+pub fn load() -> Result<Catalog, String> {
+    let path = catalog_path();
+    if path.exists() {
+        return load_from(&path);
+    }
+
+    let legacy_path = legacy_catalog_path();
+    if legacy_path.exists() {
+        let catalog = load_from(&legacy_path)?;
+        save_to(&catalog, &path)?;
+        return Ok(catalog);
+    }
+    Ok(Catalog::default())
+}
+
+pub fn load_from(path: &Path) -> Result<Catalog, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Catalog::default());
+        }
+        Err(error) => {
+            return Err(format!("Could not read {}: {error}", path.display()));
+        }
+    };
+    let catalog = if is_toml(path) {
+        toml::from_str::<Catalog>(&text).map_err(|error| error.to_string())
+    } else {
+        serde_json::from_str::<Catalog>(&text).map_err(|error| error.to_string())
+    };
+    catalog.map_err(|error| format!("Could not parse {}: {error}", path.display()))
+}
+
+pub fn save(catalog: &Catalog) -> Result<(), String> {
+    save_to(catalog, &catalog_path())
+}
+
+pub fn save_to(catalog: &Catalog, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    }
+    let text = if is_toml(path) {
+        toml::to_string_pretty(catalog).map_err(|error| error.to_string())
+    } else {
+        serde_json::to_string_pretty(catalog).map_err(|error| error.to_string())
+    }?;
+    fs::write(path, text).map_err(|error| format!("Could not write {}: {error}", path.display()))
+}
+
+fn is_toml(path: &Path) -> bool {
+    path.extension().and_then(|extension| extension.to_str()) == Some("toml")
+}
+
+fn default_config_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("obtineo")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(base) = absolute_env("XDG_CONFIG_HOME") {
+            base.join("obtineo")
+        } else {
+            home_dir().join(".config").join("obtineo")
+        }
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("obtineo")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(base) = absolute_env("XDG_DATA_HOME") {
+            base.join("obtineo")
+        } else {
+            home_dir().join(".local").join("share").join("obtineo")
+        }
+    }
+}
+
+fn absolute_env(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AppSource, TrackedApp};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("obtineo-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn missing_catalog_starts_empty() {
+        let path = scratch_dir("missing").join("config.toml");
+        let catalog = load_from(&path).unwrap();
+        assert!(catalog.apps.is_empty());
+    }
+
+    #[test]
+    fn json_catalog_round_trips_for_legacy_files() {
+        let directory = scratch_dir("json-round-trip");
+        let path = directory.join("catalog.json");
+        let mut catalog = Catalog::default();
+        catalog.apps.push(TrackedApp::new(
+            "fish".to_string(),
+            AppSource::HomebrewFormula {
+                name: "fish".to_string(),
+            },
+            Some("3.6.0".to_string()),
+        ));
+        save_to(&catalog, &path).unwrap();
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded.apps.len(), 1);
+        assert_eq!(loaded.apps[0].name, "fish");
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn toml_catalog_round_trips() {
+        let directory = scratch_dir("toml-round-trip");
+        let path = directory.join("config.toml");
+        let mut catalog = Catalog::default();
+        catalog.apps.push(TrackedApp::new(
+            "tmux".to_string(),
+            AppSource::Repository {
+                url: "https://github.com/tmux/tmux".to_string(),
+            },
+            None,
+        ));
+        save_to(&catalog, &path).unwrap();
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded.apps.len(), 1);
+        assert_eq!(loaded.apps[0].name, "tmux");
+        fs::remove_dir_all(directory).ok();
+    }
+}
