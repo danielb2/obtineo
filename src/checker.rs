@@ -5,6 +5,7 @@ use url::Url;
 
 pub struct CheckResult {
     pub latest_version: String,
+    pub latest_release_date: Option<String>,
     pub asset_url: Option<String>,
     pub asset_name: Option<String>,
     pub release_notes: Option<String>,
@@ -29,6 +30,7 @@ fn check_repository(repository_url: &str) -> Result<CheckResult, String> {
                 .unwrap_or((None, None));
             return Ok(CheckResult {
                 latest_version,
+                latest_release_date: release_date(&release),
                 asset_url,
                 asset_name,
                 release_notes: release_notes(&release),
@@ -40,6 +42,7 @@ fn check_repository(repository_url: &str) -> Result<CheckResult, String> {
         if let Some(latest_version) = first_tag(&tags) {
             return Ok(CheckResult {
                 latest_version,
+                latest_release_date: None,
                 asset_url: None,
                 asset_name: None,
                 release_notes: None,
@@ -57,6 +60,7 @@ fn check_repository(repository_url: &str) -> Result<CheckResult, String> {
         .ok_or_else(|| "The repository has no releases, tags, or commits.".to_string())?;
     Ok(CheckResult {
         latest_version,
+        latest_release_date: None,
         asset_url: None,
         asset_name: None,
         release_notes: None,
@@ -101,6 +105,14 @@ fn release_notes(release: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn release_date(release: &Value) -> Option<String> {
+    ["published_at", "created_at"]
+        .iter()
+        .find_map(|key| release.get(*key).and_then(Value::as_str))
+        .filter(|date| !date.is_empty())
+        .map(str::to_string)
+}
+
 fn first_tag(tags: &Value) -> Option<String> {
     tags.as_array()?
         .first()?
@@ -118,6 +130,7 @@ fn check_homebrew(name: &str, cask: bool) -> Result<CheckResult, String> {
         .ok_or_else(|| format!("Homebrew metadata for {name} has no version."))?;
     Ok(CheckResult {
         latest_version,
+        latest_release_date: None,
         asset_url: None,
         asset_name: None,
         release_notes: None,
@@ -258,6 +271,24 @@ fn asset_score(name: &str, platform: &str, architecture: &str) -> i32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reads_release_publication_date() {
+        let release = json!({
+            "published_at": "2026-11-16T00:00:00Z",
+            "created_at": "2026-11-15T12:00:00Z"
+        });
+        assert_eq!(
+            release_date(&release).as_deref(),
+            Some("2026-11-16T00:00:00Z")
+        );
+
+        let created_only = json!({"created_at": "2026-11-15T12:00:00Z"});
+        assert_eq!(
+            release_date(&created_only).as_deref(),
+            Some("2026-11-15T12:00:00Z")
+        );
+    }
 
     #[test]
     fn reads_homebrew_versions() {

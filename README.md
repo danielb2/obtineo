@@ -7,7 +7,8 @@ by Obtainium and Updainium. It does not connect to or modify either project.
 
 - Add any GitHub repository by pasting its URL.
 - Automatic release checks on add/edit and for missing data at startup.
-- Release notes in the details pane, with scrolling for long notes.
+- Release notes and the latest release date in the details pane, with scrolling
+  for long notes.
 - Automatic installed-version detection and manual overrides in the edit dialog.
 - macOS app-bundle detection using the same plist-based approach as Updainium.
 - Edit, delete, disable, and re-enable applications.

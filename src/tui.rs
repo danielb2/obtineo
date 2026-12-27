@@ -364,6 +364,7 @@ impl TuiApp {
                     (!override_version.is_empty()).then_some(override_version);
                 updated.detected_version = None;
                 updated.latest_version = None;
+                updated.latest_release_date = None;
                 updated.release_notes = None;
                 updated.asset_url = None;
                 updated.asset_name = None;
@@ -488,6 +489,7 @@ impl TuiApp {
                         match result {
                             Ok(check) => {
                                 app.latest_version = Some(check.latest_version);
+                                app.latest_release_date = check.latest_release_date;
                                 app.release_notes = check.release_notes;
                                 app.asset_url = check.asset_url;
                                 app.asset_name = check.asset_name;
@@ -752,7 +754,7 @@ impl TuiApp {
                     ""
                 };
                 format!(
-                    "Name: {}\nSource: {}\nStatus: {}\nCLI: {}\nInstalled: {}{}\nLatest: {}\n\nRelease notes:\n{}\n\n{}",
+                    "Name: {}\nSource: {}\nStatus: {}\nCLI: {}\nInstalled: {}{}\nLatest: {}\nLatest release date: {}\n\nRelease notes:\n{}\n\n{}",
                     app.name,
                     app.source.label(),
                     if app.disabled { "disabled" } else { "enabled" },
@@ -763,6 +765,7 @@ impl TuiApp {
                     installed,
                     override_note,
                     app.latest_version.as_deref().unwrap_or("not checked"),
+                    release_date_label(app.latest_release_date.as_deref()),
                     app.release_notes.as_deref().unwrap_or("No release notes available."),
                     app.last_error
                         .clone()
@@ -1043,6 +1046,14 @@ fn draw_update_progress(frame: &mut Frame, name: &str, progress: actions::Update
     );
 }
 
+fn release_date_label(value: Option<&str>) -> String {
+    value
+        .and_then(|value| value.split('T').next())
+        .filter(|date| !date.is_empty())
+        .unwrap_or("unavailable")
+        .to_string()
+}
+
 fn edit_input(app: &crate::model::TrackedApp) -> String {
     match &app.source {
         AppSource::Repository { url } => {
@@ -1123,6 +1134,7 @@ mod tests {
         let mut tracked = parse_add_input("https://github.com/fish-shell/fish-shell").unwrap();
         tracked.detected_version = Some("3.6.0".to_string());
         tracked.latest_version = Some("4.10.0".to_string());
+        tracked.latest_release_date = Some("2026-11-16T00:00:00Z".to_string());
         tracked.release_notes = Some("Fixed bugs and improved performance.".to_string());
         catalog.apps.push(tracked);
         let mut app = TuiApp {
@@ -1154,6 +1166,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(content.contains("Installed: 3.6.0"));
+        assert!(content.contains("Latest release date: 2026-11-16"));
         assert!(!content.contains("Detected:"));
         assert!(!content.contains("Override:"));
         assert!(content.contains("Release notes:"));

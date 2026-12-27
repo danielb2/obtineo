@@ -56,6 +56,8 @@ pub struct TrackedApp {
     #[serde(default)]
     pub disabled: bool,
     pub latest_version: Option<String>,
+    #[serde(default)]
+    pub latest_release_date: Option<String>,
     pub asset_url: Option<String>,
     pub asset_name: Option<String>,
     pub last_error: Option<String>,
@@ -74,6 +76,7 @@ impl TrackedApp {
             release_notes: None,
             disabled: false,
             latest_version: None,
+            latest_release_date: None,
             asset_url: None,
             asset_name: None,
             last_error: None,
