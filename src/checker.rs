@@ -15,20 +15,30 @@ pub struct CheckResult {
 }
 
 pub fn check_app(app: &TrackedApp, github_token: Option<&str>) -> Result<CheckResult, String> {
-    check_repository(&app.url, github_token)
+    check_repository(&app.url, github_token, app.project_description.clone())
 }
 
 fn check_repository(
     repository_url: &str,
     github_token: Option<&str>,
+    cached_description: Option<String>,
 ) -> Result<CheckResult, String> {
     let (owner, repository) = parse_github_repository(repository_url)?;
     let base_url = format!("https://api.github.com/repos/{owner}/{repository}");
-    let project_description = get_json(&base_url, github_token)
-        .ok()
-        .and_then(|repository| repository_description(&repository));
+    let (description_result, release_result) = std::thread::scope(|scope| {
+        let description = cached_description
+            .is_none()
+            .then(|| scope.spawn(|| get_json(&base_url, github_token)));
+        let release =
+            scope.spawn(|| get_json(&format!("{base_url}/releases/latest"), github_token));
+        (description.map(|handle| handle.join()), release.join())
+    });
+    let project_description = match description_result {
+        Some(Ok(Ok(repository))) => repository_description(&repository).or(cached_description),
+        _ => cached_description,
+    };
 
-    if let Ok(release) = get_json(&format!("{base_url}/releases/latest"), github_token) {
+    if let Some(release) = release_result.ok().and_then(|result| result.ok()) {
         if let Some(latest_version) = release_version(&release) {
             let (asset_url, asset_name) = select_asset(&release)
                 .map(|(url, name)| (Some(url), Some(name)))
@@ -165,11 +175,18 @@ fn gh_auth_token() -> Option<String> {
         .clone()
 }
 
+static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+fn http_agent() -> &'static ureq::Agent {
+    HTTP_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(15))
+            .build()
+    })
+}
+
 fn get_json(url: &str, configured_token: Option<&str>) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .build();
-    let request = agent
+    let request = http_agent()
         .get(url)
         .set("User-Agent", "obtineo/0.1")
         .set("Accept", "application/json");

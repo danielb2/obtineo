@@ -1,5 +1,6 @@
 use crate::catalog;
 use crate::model::TrackedApp;
+use serde_json::Value;
 use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -46,6 +47,7 @@ struct PackageInstallation {
     manager: PackageManager,
     name: String,
     version: Option<String>,
+    latest_version: Option<String>,
 }
 
 fn package_names(app: &TrackedApp) -> Vec<String> {
@@ -121,21 +123,110 @@ fn package_detect_commands(
     }
 }
 
+fn package_latest_commands(
+    manager: PackageManager,
+    name: &str,
+) -> Vec<(&'static str, Vec<String>)> {
+    match manager {
+        PackageManager::Homebrew => vec![("brew", package_args(&["info", "--json=v2"], name, &[]))],
+        PackageManager::Apt => vec![("apt-cache", package_args(&["policy"], name, &[]))],
+        PackageManager::Apk => vec![("apk", package_args(&["list", "-v"], name, &[]))],
+        PackageManager::Mise => vec![("mise", package_args(&["latest"], name, &[]))],
+        PackageManager::Asdf => vec![("asdf", package_args(&["latest"], name, &[]))],
+        PackageManager::Pacman => vec![("pacman", package_args(&["-Si"], name, &[]))],
+        PackageManager::Dnf => vec![("dnf", package_args(&["list", "--available"], name, &[]))],
+        PackageManager::Nix => vec![("nix-env", package_args(&["-qaP"], name, &[]))],
+        PackageManager::Winget => vec![(
+            "winget",
+            package_args(&["show", "--id"], name, &["--exact"]),
+        )],
+        PackageManager::Choco => vec![(
+            "choco",
+            package_args(&["list", "--all-versions", "--exact"], name, &[]),
+        )],
+    }
+}
+
+fn homebrew_latest_version(metadata: &Value) -> Option<String> {
+    let formula = metadata.as_array()?.first()?;
+    formula
+        .get("versions")
+        .and_then(|versions| versions.get("stable"))
+        .and_then(Value::as_str)
+        .or_else(|| formula.get("version").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+fn detect_package_latest(manager: PackageManager, name: &str) -> Option<String> {
+    for (program, args) in package_latest_commands(manager, name) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Ok(output) = run_command(program, &args, true) else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.trim().is_empty() {
+            continue;
+        }
+        if manager == PackageManager::Homebrew {
+            if let Ok(metadata) = serde_json::from_slice::<Value>(&output.stdout) {
+                if let Some(version) = homebrew_latest_version(&metadata) {
+                    return Some(version);
+                }
+            }
+            continue;
+        }
+        if let Some(version) = parse_package_version(&output) {
+            return Some(version);
+        }
+    }
+    None
+}
+
+fn package_managers_for_platform() -> Vec<PackageManager> {
+    match std::env::consts::OS {
+        "macos" => vec![
+            PackageManager::Homebrew,
+            PackageManager::Mise,
+            PackageManager::Asdf,
+            PackageManager::Nix,
+        ],
+        "linux" => vec![
+            PackageManager::Homebrew,
+            PackageManager::Apt,
+            PackageManager::Apk,
+            PackageManager::Pacman,
+            PackageManager::Dnf,
+            PackageManager::Mise,
+            PackageManager::Asdf,
+            PackageManager::Nix,
+        ],
+        "windows" => vec![
+            PackageManager::Mise,
+            PackageManager::Asdf,
+            PackageManager::Winget,
+            PackageManager::Choco,
+        ],
+        _ => vec![
+            PackageManager::Homebrew,
+            PackageManager::Apt,
+            PackageManager::Apk,
+            PackageManager::Mise,
+            PackageManager::Asdf,
+            PackageManager::Pacman,
+            PackageManager::Dnf,
+            PackageManager::Nix,
+            PackageManager::Winget,
+            PackageManager::Choco,
+        ],
+    }
+}
+
 fn detect_package_installation(app: &TrackedApp) -> Option<PackageInstallation> {
-    let managers = [
-        PackageManager::Homebrew,
-        PackageManager::Apt,
-        PackageManager::Apk,
-        PackageManager::Mise,
-        PackageManager::Asdf,
-        PackageManager::Pacman,
-        PackageManager::Dnf,
-        PackageManager::Nix,
-        PackageManager::Winget,
-        PackageManager::Choco,
-    ];
     for name in package_names(app) {
-        for manager in managers {
+        for manager in package_managers_for_platform() {
             for (program, args) in package_detect_commands(manager, &name) {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 let Ok(output) = run_command(program, &args, false) else {
@@ -154,6 +245,7 @@ fn detect_package_installation(app: &TrackedApp) -> Option<PackageInstallation> 
                 }
                 return Some(PackageInstallation {
                     manager,
+                    latest_version: detect_package_latest(manager, &name),
                     name,
                     version: parse_package_version(&output),
                 });
@@ -233,6 +325,7 @@ where
 pub fn detect_installed_version(app: &mut TrackedApp) -> Result<Option<String>, String> {
     if let Some(installation) = detect_package_installation(app) {
         app.installation_method = Some(installation.manager.label().to_string());
+        app.package_latest_version = installation.latest_version.clone();
         if let Some(version) = installation.version {
             return Ok(Some(version));
         }

@@ -107,6 +107,7 @@ enum CheckMessage {
     Finished {
         index: usize,
         detected: Option<String>,
+        package_latest_version: Option<String>,
         installation_method: Option<String>,
         result: Result<checker::CheckResult, String>,
     },
@@ -562,6 +563,7 @@ impl TuiApp {
                 updated.latest_release_date = None;
                 updated.release_notes = None;
                 updated.project_description = None;
+                updated.package_latest_version = None;
                 updated.installation_method = None;
                 updated.asset_url = None;
                 updated.asset_name = None;
@@ -625,7 +627,7 @@ impl TuiApp {
         if indices.is_empty() || self.check_receiver.is_some() {
             return;
         }
-        let worker_count = indices.len().clamp(1, 4);
+        let worker_count = indices.len().clamp(1, 8);
         let apps = Arc::new(self.catalog.apps.clone());
         let github_token = self.catalog.github_token.clone();
         let queue = Arc::new(Mutex::new(VecDeque::from(indices)));
@@ -658,6 +660,7 @@ impl TuiApp {
                         .send(CheckMessage::Finished {
                             index,
                             detected,
+                            package_latest_version: app.package_latest_version.clone(),
                             installation_method: app.installation_method.clone(),
                             result,
                         })
@@ -685,12 +688,14 @@ impl TuiApp {
                 Ok(CheckMessage::Finished {
                     index,
                     detected,
+                    package_latest_version,
                     installation_method,
                     result,
                 }) => {
                     received = true;
                     if let Some(app) = self.catalog.apps.get_mut(index) {
                         app.detected_version = detected;
+                        app.package_latest_version = package_latest_version;
                         app.installation_method = installation_method;
                         match result {
                             Ok(check) => {
@@ -849,6 +854,7 @@ impl TuiApp {
                     if let Ok(version) = actions::detect_installed_version(&mut app) {
                         if let Some(target) = self.catalog.apps.get_mut(index) {
                             target.detected_version = version;
+                            target.package_latest_version = app.package_latest_version.clone();
                             target.installation_method = app.installation_method.clone();
                         }
                     }
@@ -1009,12 +1015,15 @@ impl TuiApp {
             1,
             list_area.height,
         );
-        frame.render_widget(
-            Block::default()
-                .borders(Borders::LEFT)
-                .style(Style::default().fg(Color::DarkGray)),
-            divider_area,
-        );
+        let divider_area = clip_rect(divider_area, frame.area());
+        if divider_area.width > 0 && divider_area.height > 0 {
+            frame.render_widget(
+                Block::default()
+                    .borders(Borders::LEFT)
+                    .style(Style::default().fg(Color::DarkGray)),
+                divider_area,
+            );
+        }
 
         let selected_app = sorted_indices
             .get(self.selected)
@@ -1044,10 +1053,13 @@ impl TuiApp {
             3,
             DETAILS_TAB_HEIGHT,
         );
-        frame.render_widget(
-            Paragraph::new(" • ").style(Style::default().fg(Color::DarkGray)),
-            bullet_area,
-        );
+        let bullet_area = clip_rect(bullet_area, details_area);
+        if bullet_area.width > 0 && bullet_area.height > 0 {
+            frame.render_widget(
+                Paragraph::new(" • ").style(Style::default().fg(Color::DarkGray)),
+                bullet_area,
+            );
+        }
         let content_area = details_content_area(details_area);
         match (&selected_app, self.details_tab) {
             (Some(app), DetailsTab::Overview) => {
@@ -1446,6 +1458,20 @@ fn panel_percent_from_mouse(list_area: Rect, details_area: Rect, column: u16) ->
     ((offset * 100 / body_width as u32).clamp(20, 80)) as u16
 }
 
+fn clip_rect(area: Rect, bounds: Rect) -> Rect {
+    let x = area.x.max(bounds.x);
+    let y = area.y.max(bounds.y);
+    let right = area
+        .x
+        .saturating_add(area.width)
+        .min(bounds.x.saturating_add(bounds.width));
+    let bottom = area
+        .y
+        .saturating_add(area.height)
+        .min(bounds.y.saturating_add(bounds.height));
+    Rect::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
+}
+
 fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
     column >= area.x
         && column < area.x.saturating_add(area.width)
@@ -1457,9 +1483,15 @@ const DETAILS_TAB_HEIGHT: u16 = 1;
 
 fn details_tab_rects(area: Rect) -> [Rect; 2] {
     let inner = Block::default().borders(Borders::ALL).inner(area);
+    let first_width = 10.min(inner.width);
+    let second_x = inner
+        .x
+        .saturating_add(13)
+        .min(inner.x.saturating_add(inner.width));
+    let second_width = 15.min(inner.width.saturating_sub(second_x.saturating_sub(inner.x)));
     [
-        Rect::new(inner.x, inner.y, 10, DETAILS_TAB_HEIGHT),
-        Rect::new(inner.x.saturating_add(13), inner.y, 15, DETAILS_TAB_HEIGHT),
+        Rect::new(inner.x, inner.y, first_width, DETAILS_TAB_HEIGHT),
+        Rect::new(second_x, inner.y, second_width, DETAILS_TAB_HEIGHT),
     ]
 }
 
@@ -1474,6 +1506,10 @@ fn details_content_area(area: Rect) -> Rect {
 }
 
 fn draw_detail_tab(frame: &mut Frame, area: Rect, title: &str, selected: bool) {
+    let area = clip_rect(area, frame.area());
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let style = if selected {
         Style::default()
             .fg(Color::Cyan)
@@ -1709,14 +1745,21 @@ fn update_readiness(app: &TrackedApp) -> Result<(), String> {
         ));
     }
     if package_manager {
-        return Err(format!(
-            "{} has {}, but GitHub latest is {}. The package manager may not have caught up yet.",
-            app.installation_method
-                .as_deref()
-                .unwrap_or("package manager"),
-            installed,
-            latest
-        ));
+        if let Some(package_latest) = app.package_latest_version.as_deref() {
+            if versions_match(package_latest, latest) {
+                return Ok(());
+            }
+            if is_newer(latest, package_latest) {
+                return Err(format!(
+                    "{} has {}, but GitHub latest is {}. The package manager may not have caught up yet.",
+                    app.installation_method
+                        .as_deref()
+                        .unwrap_or("package manager"),
+                    package_latest,
+                    latest
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -2352,6 +2395,7 @@ mod tests {
         app.latest_version = Some("2.0".to_string());
         app.installation_method = Some("Homebrew".to_string());
         app.detected_version = Some("1.0".to_string());
+        app.package_latest_version = Some("1.0".to_string());
         let error = update_readiness(&app).unwrap_err();
         assert!(error.contains("Homebrew has 1.0"));
         assert!(error.contains("may not have caught up"));
@@ -2368,6 +2412,25 @@ mod tests {
         app.detected_version = Some("3.0".to_string());
         let error = update_readiness(&app).unwrap_err();
         assert!(error.contains("newer than the latest GitHub release"));
+    }
+
+    #[test]
+    fn package_manager_latest_allows_github_release() {
+        let mut app = TrackedApp::new(
+            "lazydocker".to_string(),
+            "https://github.com/jesseduffield/lazydocker".to_string(),
+            Some("0.25.0".to_string()),
+        );
+        app.latest_version = Some("v0.25.2".to_string());
+        app.installation_method = Some("mise".to_string());
+        app.detected_version = Some("0.25.0".to_string());
+        app.package_latest_version = Some("0.25.2".to_string());
+        assert!(update_readiness(&app).is_ok());
+
+        app.package_latest_version = Some("0.25.1".to_string());
+        let error = update_readiness(&app).unwrap_err();
+        assert!(error.contains("mise has 0.25.1"));
+        assert!(error.contains("may not have caught up"));
     }
 
     #[test]
@@ -2389,6 +2452,28 @@ mod tests {
         assert_eq!(version_style(&app).fg, Some(Color::Red));
         app.disabled = true;
         assert_eq!(version_style(&app).fg, Some(Color::DarkGray));
+    }
+
+    #[test]
+    fn detail_tabs_clip_to_narrow_buffers() {
+        let backend = TestBackend::new(110, 64);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let terminal_area = Rect::new(0, 0, 110, 64);
+        let (_, _, details_area, _) = dashboard_layout(terminal_area, 80);
+        terminal
+            .draw(|frame| {
+                for (tab, title) in details_tab_rects(details_area)
+                    .into_iter()
+                    .zip(["overview", "release notes"])
+                {
+                    draw_detail_tab(frame, tab, title, false);
+                }
+                draw_detail_tab(frame, Rect::new(110, 4, 15, 1), "release notes", true);
+            })
+            .unwrap();
+        for tab in details_tab_rects(Rect::new(0, 0, 20, 10)) {
+            assert!(tab.x.saturating_add(tab.width) <= 20);
+        }
     }
 
     #[test]
