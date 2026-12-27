@@ -2,6 +2,19 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.4.0 - 2026-12-27
+
+### Features
+- Added package-manager detection and native upgrades for Homebrew, apt, apk, mise, asdf, pacman, dnf, nix, winget, and choco, with the detected installation method shown in Overview.
+- Added resizable list and details panels, clearer `*` update markers, and update-readiness explanations when an app is current or a package manager trails the latest GitHub release.
+- Separated tracked-app configuration from cached runtime metadata in `metadata.toml`, with automatic migration from combined catalogs.
+- Added `-v`/`--version` output that prints the version without starting the TUI, plus the version in the dashboard header and more compact dialogs.
+
+### Fixes
+- Preserved cached versions and release notes across restarts instead of overwriting metadata with blank records.
+- Made mise exact-pin updates take effect with post-update verification and reused cached manager-latest versions to speed up release checks.
+- Defaulted new apps to the `--version` flag and isolated test storage from production config and metadata directories.
+
 ## 0.3.1 - 2026-12-27
 
 ### Fixes
