@@ -1,5 +1,7 @@
-use crate::model::{AppSource, TrackedApp};
+use crate::model::TrackedApp;
 use serde_json::Value;
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
 
@@ -11,19 +13,18 @@ pub struct CheckResult {
     pub release_notes: Option<String>,
 }
 
-pub fn check_app(app: &TrackedApp) -> Result<CheckResult, String> {
-    match &app.source {
-        AppSource::Repository { url } => check_repository(url),
-        AppSource::HomebrewFormula { name } => check_homebrew(name, false),
-        AppSource::HomebrewCask { name } => check_homebrew(name, true),
-    }
+pub fn check_app(app: &TrackedApp, github_token: Option<&str>) -> Result<CheckResult, String> {
+    check_repository(&app.url, github_token)
 }
 
-fn check_repository(repository_url: &str) -> Result<CheckResult, String> {
+fn check_repository(
+    repository_url: &str,
+    github_token: Option<&str>,
+) -> Result<CheckResult, String> {
     let (owner, repository) = parse_github_repository(repository_url)?;
     let base_url = format!("https://api.github.com/repos/{owner}/{repository}");
 
-    if let Ok(release) = get_json(&format!("{base_url}/releases/latest")) {
+    if let Ok(release) = get_json(&format!("{base_url}/releases/latest"), github_token) {
         if let Some(latest_version) = release_version(&release) {
             let (asset_url, asset_name) = select_asset(&release)
                 .map(|(url, name)| (Some(url), Some(name)))
@@ -38,7 +39,7 @@ fn check_repository(repository_url: &str) -> Result<CheckResult, String> {
         }
     }
 
-    if let Ok(tags) = get_json(&format!("{base_url}/tags?per_page=1")) {
+    if let Ok(tags) = get_json(&format!("{base_url}/tags?per_page=1"), github_token) {
         if let Some(latest_version) = first_tag(&tags) {
             return Ok(CheckResult {
                 latest_version,
@@ -50,7 +51,7 @@ fn check_repository(repository_url: &str) -> Result<CheckResult, String> {
         }
     }
 
-    let commits = get_json(&format!("{base_url}/commits?per_page=1"))?;
+    let commits = get_json(&format!("{base_url}/commits?per_page=1"), github_token)?;
     let latest_version = commits
         .as_array()
         .and_then(|commits| commits.first())
@@ -121,49 +122,56 @@ fn first_tag(tags: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn check_homebrew(name: &str, cask: bool) -> Result<CheckResult, String> {
-    let kind = if cask { "cask" } else { "formula" };
-    let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
-    let api_url = format!("https://formulae.brew.sh/api/{kind}/{encoded}.json");
-    let metadata = get_json(&api_url)?;
-    let latest_version = homebrew_version(&metadata)
-        .ok_or_else(|| format!("Homebrew metadata for {name} has no version."))?;
-    Ok(CheckResult {
-        latest_version,
-        latest_release_date: None,
-        asset_url: None,
-        asset_name: None,
-        release_notes: None,
-    })
+fn github_token() -> Option<String> {
+    for name in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(token) = std::env::var(name) {
+            let token = token.trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    gh_auth_token()
 }
 
-fn get_json(url: &str) -> Result<Value, String> {
+fn gh_auth_token() -> Option<String> {
+    static TOKEN: OnceLock<Option<String>> = OnceLock::new();
+    TOKEN
+        .get_or_init(|| {
+            let output = Command::new("gh").args(["auth", "token"]).output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let token = String::from_utf8(output.stdout).ok()?;
+            let token = token.trim();
+            (!token.is_empty()).then(|| token.to_string())
+        })
+        .clone()
+}
+
+fn get_json(url: &str, configured_token: Option<&str>) -> Result<Value, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
         .build();
-    let response = agent
+    let request = agent
         .get(url)
         .set("User-Agent", "obtineo/0.1")
-        .set("Accept", "application/json")
+        .set("Accept", "application/json");
+    let request = if url.starts_with("https://api.github.com/") {
+        let token = configured_token.map(str::to_string).or_else(github_token);
+        match token {
+            Some(token) => request.set("Authorization", &format!("Bearer {token}")),
+            None => request,
+        }
+    } else {
+        request
+    };
+    let response = request
         .call()
         .map_err(|error| format!("Could not fetch {url}: {error}"))?;
     response
         .into_json::<Value>()
         .map_err(|error| format!("Could not decode {url}: {error}"))
-}
-
-fn homebrew_version(metadata: &Value) -> Option<String> {
-    if let Some(versions) = metadata.get("versions") {
-        for key in ["stable", "latest", "head"] {
-            if let Some(version) = versions.get(key).and_then(Value::as_str) {
-                return Some(version.to_string());
-            }
-        }
-    }
-    metadata
-        .get("version")
-        .and_then(Value::as_str)
-        .map(str::to_string)
 }
 
 fn select_asset(release: &Value) -> Option<(String, String)> {
@@ -288,14 +296,6 @@ mod tests {
             release_date(&created_only).as_deref(),
             Some("2026-11-15T12:00:00Z")
         );
-    }
-
-    #[test]
-    fn reads_homebrew_versions() {
-        let formula = json!({"versions": {"stable": "3.7.0", "head": "HEAD"}});
-        let cask = json!({"versions": {"latest": "2.14.8"}});
-        assert_eq!(homebrew_version(&formula).as_deref(), Some("3.7.0"));
-        assert_eq!(homebrew_version(&cask).as_deref(), Some("2.14.8"));
     }
 
     #[test]

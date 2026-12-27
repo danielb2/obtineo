@@ -11,37 +11,11 @@ pub fn default_version_flag() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AppSource {
-    Repository { url: String },
-    // Kept so catalogs created by earlier versions remain readable.
-    HomebrewFormula { name: String },
-    HomebrewCask { name: String },
-}
-
-impl AppSource {
-    pub fn label(&self) -> String {
-        match self {
-            Self::Repository { url } => format!("GitHub: {url}"),
-            Self::HomebrewFormula { name } => format!("Homebrew formula: {name}"),
-            Self::HomebrewCask { name } => format!("Homebrew cask: {name}"),
-        }
-    }
-
-    pub fn is_homebrew(&self) -> bool {
-        matches!(
-            self,
-            Self::HomebrewFormula { .. } | Self::HomebrewCask { .. }
-        )
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackedApp {
     pub id: String,
     pub name: String,
-    pub source: AppSource,
+    pub url: String,
     #[serde(default)]
     pub executable: Option<String>,
     #[serde(default = "default_version_flag")]
@@ -64,11 +38,11 @@ pub struct TrackedApp {
 }
 
 impl TrackedApp {
-    pub fn new(name: String, source: AppSource, installed_version: Option<String>) -> Self {
+    pub fn new(name: String, url: String, installed_version: Option<String>) -> Self {
         Self {
             id: next_id(),
             name,
-            source,
+            url,
             executable: None,
             version_flag: default_version_flag(),
             installed_version,
@@ -112,6 +86,8 @@ impl TrackedApp {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Catalog {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_token: Option<String>,
     #[serde(default)]
     pub apps: Vec<TrackedApp>,
 }
@@ -129,8 +105,6 @@ pub fn parse_add_input(input: &str) -> Result<TrackedApp, String> {
     match *kind {
         "github" => parse_github(&parts),
         "repo" => parse_repository(&parts),
-        "formula" => parse_homebrew(&parts, false),
-        "cask" => parse_homebrew(&parts, true),
         _ => Err(ADD_USAGE.to_string()),
     }
 }
@@ -139,9 +113,9 @@ fn parse_github(parts: &[&str]) -> Result<TrackedApp, String> {
     if !(2..=4).contains(&parts.len()) {
         return Err(ADD_USAGE.to_string());
     }
-    let (name, source) = parse_github_source(parts[1])?;
+    let (name, url) = parse_github_url(parts[1])?;
     let (inferred_executable, inferred_version_flag) = infer_cli_settings(&name);
-    let mut app = TrackedApp::new(name, source, None);
+    let mut app = TrackedApp::new(name, url, None);
     app.executable = Some(
         parts
             .get(2)
@@ -167,12 +141,12 @@ fn parse_repository(parts: &[&str]) -> Result<TrackedApp, String> {
     if !(2..=3).contains(&parts.len()) {
         return Err(ADD_USAGE.to_string());
     }
-    let (name, source) = parse_github_source(parts[1])?;
+    let (name, url) = parse_github_url(parts[1])?;
     let installed = parts.get(2).map(|value| (*value).to_string());
-    Ok(TrackedApp::new(name, source, installed))
+    Ok(TrackedApp::new(name, url, installed))
 }
 
-fn parse_github_source(value: &str) -> Result<(String, AppSource), String> {
+fn parse_github_url(value: &str) -> Result<(String, String), String> {
     let parsed =
         Url::parse(value).map_err(|_| "Enter a valid GitHub repository URL.".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -194,39 +168,7 @@ fn parse_github_source(value: &str) -> Result<(String, AppSource), String> {
     if repository.is_empty() {
         return Err("The repository URL has no repository name.".to_string());
     }
-    Ok((
-        repository.to_string(),
-        AppSource::Repository {
-            url: parsed.to_string(),
-        },
-    ))
-}
-
-fn parse_homebrew(parts: &[&str], cask: bool) -> Result<TrackedApp, String> {
-    if !(2..=3).contains(&parts.len()) {
-        return Err(ADD_USAGE.to_string());
-    }
-    let name = parts[1];
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "-_.+".contains(character))
-    {
-        return Err(
-            "Homebrew names may contain letters, numbers, '-', '_', '.', and '+'.".to_string(),
-        );
-    }
-    let source = if cask {
-        AppSource::HomebrewCask {
-            name: name.to_string(),
-        }
-    } else {
-        AppSource::HomebrewFormula {
-            name: name.to_string(),
-        }
-    };
-    let installed = parts.get(2).map(|value| (*value).to_string());
-    Ok(TrackedApp::new(name.to_string(), source, installed))
+    Ok((repository.to_string(), parsed.to_string()))
 }
 
 fn next_id() -> String {
@@ -306,7 +248,7 @@ mod tests {
         let repository = parse_add_input("repo https://github.com/owner/repo 1.0.0").unwrap();
         assert_eq!(repository.name, "repo");
         assert_eq!(repository.installed_version.as_deref(), Some("1.0.0"));
-        assert!(matches!(repository.source, AppSource::Repository { .. }));
+        assert_eq!(repository.url, "https://github.com/owner/repo");
     }
 
     #[test]
@@ -320,9 +262,7 @@ mod tests {
     fn disabled_apps_do_not_report_updates() {
         let mut app = TrackedApp::new(
             "repo".to_string(),
-            AppSource::Repository {
-                url: "https://github.com/owner/repo".to_string(),
-            },
+            "https://github.com/owner/repo".to_string(),
             None,
         );
         app.detected_version = Some("1.0.0".to_string());

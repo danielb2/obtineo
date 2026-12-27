@@ -169,7 +169,7 @@ fn home_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{AppSource, TrackedApp};
+    use crate::model::TrackedApp;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn scratch_dir(tag: &str) -> PathBuf {
@@ -194,9 +194,7 @@ mod tests {
         let mut catalog = Catalog::default();
         catalog.apps.push(TrackedApp::new(
             "fish".to_string(),
-            AppSource::HomebrewFormula {
-                name: "fish".to_string(),
-            },
+            "https://github.com/fish-shell/fish-shell".to_string(),
             Some("3.6.0".to_string()),
         ));
         save_to(&catalog, &path).unwrap();
@@ -211,17 +209,21 @@ mod tests {
         let directory = scratch_dir("toml-round-trip");
         let path = directory.join("config.toml");
         let mut catalog = Catalog::default();
+        catalog.github_token = Some("test-github-token".to_string());
         catalog.apps.push(TrackedApp::new(
             "tmux".to_string(),
-            AppSource::Repository {
-                url: "https://github.com/tmux/tmux".to_string(),
-            },
+            "https://github.com/tmux/tmux".to_string(),
             None,
         ));
         save_to(&catalog, &path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("url = \"https://github.com/tmux/tmux\""));
+        assert!(!text.contains("[apps.source]"));
+        assert!(!text.contains("type = \"repository\""));
         let loaded = load_from(&path).unwrap();
         assert_eq!(loaded.apps.len(), 1);
         assert_eq!(loaded.apps[0].name, "tmux");
+        assert_eq!(loaded.github_token.as_deref(), Some("test-github-token"));
         fs::remove_dir_all(directory).ok();
     }
 

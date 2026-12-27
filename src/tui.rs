@@ -1,7 +1,7 @@
 use crate::actions;
 use crate::catalog;
 use crate::checker;
-use crate::model::{parse_add_input, AppSource, Catalog, ADD_USAGE};
+use crate::model::{is_newer, parse_add_input, Catalog, TrackedApp, ADD_USAGE};
 use crossterm::event::{self, Event, KeyCode, KeyEvent};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -10,6 +10,7 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::collections::VecDeque;
@@ -65,6 +66,7 @@ fn run_loop(
 enum Mode {
     Normal,
     Add,
+    Settings,
     EditApp(usize),
     ConfirmUpdate(usize),
     ConfirmDelete(usize),
@@ -146,6 +148,7 @@ impl TuiApp {
         match self.mode.clone() {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Add | Mode::EditApp(_) => self.handle_input_key(key),
+            Mode::Settings => self.handle_settings_key(key),
             Mode::ConfirmUpdate(index) => self.handle_update_confirmation_key(key, index),
             Mode::ConfirmDelete(index) => self.handle_delete_confirmation_key(key, index),
             Mode::ConfirmDisable(index) => self.handle_disable_confirmation_key(key, index),
@@ -167,6 +170,11 @@ impl TuiApp {
                 self.input.clear();
                 self.override_input.clear();
                 self.edit_field = EditField::Application;
+                self.status = None;
+            }
+            KeyCode::Char('s') => {
+                self.input = self.catalog.github_token.clone().unwrap_or_default();
+                self.mode = Mode::Settings;
                 self.status = None;
             }
             KeyCode::Char('e') => {
@@ -201,6 +209,40 @@ impl TuiApp {
             }
             _ => {}
         }
+    }
+
+    fn handle_settings_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.input.clear();
+                self.status = None;
+            }
+            KeyCode::Enter => self.finish_settings(),
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(character) => self.input.push(character),
+            _ => {}
+        }
+    }
+
+    fn finish_settings(&mut self) {
+        let token = self.input.trim().to_string();
+        let token = (!token.is_empty()).then_some(token);
+        let previous_token = self.catalog.github_token.clone();
+        self.catalog.github_token = token.clone();
+        let save_result = self.save_catalog();
+        if save_result.is_err() {
+            self.catalog.github_token = previous_token;
+        }
+        self.mode = Mode::Normal;
+        self.input.clear();
+        self.status = Some(match save_result {
+            Ok(()) if token.is_some() => "GitHub token saved. Press r to check all.".to_string(),
+            Ok(()) => "GitHub token cleared. Press r to check all.".to_string(),
+            Err(error) => format!("Could not save GitHub token: {error}"),
+        });
     }
 
     fn handle_input_key(&mut self, key: KeyEvent) {
@@ -329,7 +371,7 @@ impl TuiApp {
                 let name = app.name.clone();
                 self.catalog.apps.push(app);
                 let index = self.catalog.apps.len() - 1;
-                self.selected = index;
+                self.select_catalog_index(index);
                 self.mode = Mode::Normal;
                 self.input.clear();
                 self.start_check(vec![index]);
@@ -356,7 +398,7 @@ impl TuiApp {
             Ok(replacement) => {
                 let mut updated = existing;
                 updated.name = replacement.name;
-                updated.source = replacement.source;
+                updated.url = replacement.url;
                 updated.executable = replacement.executable;
                 updated.version_flag = replacement.version_flag;
                 let override_version = self.override_input.trim().to_string();
@@ -371,6 +413,7 @@ impl TuiApp {
                 updated.last_error = None;
                 let name = updated.name.clone();
                 self.catalog.apps[index] = updated;
+                self.select_catalog_index(index);
                 self.mode = Mode::Normal;
                 self.input.clear();
                 self.start_check(vec![index]);
@@ -399,6 +442,7 @@ impl TuiApp {
             Ok(()) => format!("{name} enabled."),
             Err(error) => format!("Could not save {name}: {error}"),
         });
+        self.select_catalog_index(index);
     }
 
     fn delete_app(&mut self, index: usize) {
@@ -407,11 +451,7 @@ impl TuiApp {
             return;
         };
         self.catalog.apps.remove(index);
-        self.selected = if self.catalog.apps.is_empty() {
-            0
-        } else {
-            index.min(self.catalog.apps.len() - 1)
-        };
+        self.selected = self.selected.min(self.catalog.apps.len().saturating_sub(1));
         self.mode = Mode::Normal;
         let save_result = self.save_catalog();
         self.status = Some(match save_result {
@@ -426,6 +466,7 @@ impl TuiApp {
         }
         let worker_count = indices.len().clamp(1, 4);
         let apps = Arc::new(self.catalog.apps.clone());
+        let github_token = self.catalog.github_token.clone();
         let queue = Arc::new(Mutex::new(VecDeque::from(indices)));
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
@@ -434,6 +475,7 @@ impl TuiApp {
                 let apps = Arc::clone(&apps);
                 let queue = Arc::clone(&queue);
                 let sender = sender.clone();
+                let github_token = github_token.clone();
                 workers.push(thread::spawn(move || loop {
                     let index = {
                         let mut queue = queue.lock().unwrap();
@@ -445,7 +487,7 @@ impl TuiApp {
                     let Some(mut app) = apps.get(index).cloned() else {
                         continue;
                     };
-                    let result = checker::check_app(&app);
+                    let result = checker::check_app(&app, github_token.as_deref());
                     if let Ok(check) = &result {
                         app.asset_url = check.asset_url.clone();
                         app.asset_name = check.asset_name.clone();
@@ -622,7 +664,7 @@ impl TuiApp {
         self.mode = Mode::Normal;
         match result {
             Ok(message) => {
-                if app.executable.is_some() || app.source.is_homebrew() {
+                if app.executable.is_some() {
                     if let Ok(version) = actions::detect_installed_version(&app) {
                         if let Some(target) = self.catalog.apps.get_mut(index) {
                             target.detected_version = version;
@@ -657,12 +699,44 @@ impl TuiApp {
         }
     }
 
+    fn sorted_app_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.catalog.apps.len()).collect();
+        indices.sort_by(|left, right| {
+            let left_app = &self.catalog.apps[*left];
+            let right_app = &self.catalog.apps[*right];
+            left_app
+                .disabled
+                .cmp(&right_app.disabled)
+                .then_with(|| {
+                    right_app
+                        .update_available()
+                        .cmp(&left_app.update_available())
+                })
+                .then_with(|| {
+                    left_app
+                        .name
+                        .to_lowercase()
+                        .cmp(&right_app.name.to_lowercase())
+                })
+                .then_with(|| left_app.name.cmp(&right_app.name))
+        });
+        indices
+    }
+
     fn selected_index(&self) -> Option<usize> {
         if self.catalog.apps.is_empty() {
-            None
-        } else {
-            Some(self.selected.min(self.catalog.apps.len() - 1))
+            return None;
         }
+        let indices = self.sorted_app_indices();
+        Some(indices[self.selected.min(indices.len() - 1)])
+    }
+
+    fn select_catalog_index(&mut self, index: usize) {
+        let indices = self.sorted_app_indices();
+        self.selected = indices
+            .iter()
+            .position(|candidate| *candidate == index)
+            .unwrap_or(0);
     }
 
     fn scroll_details(&mut self, down: bool) {
@@ -713,21 +787,18 @@ impl TuiApp {
         .block(Block::default().borders(Borders::ALL).title("Dashboard"));
         frame.render_widget(header, vertical[0]);
 
-        let items: Vec<ListItem> = self
-            .catalog
-            .apps
+        let sorted_indices = self.sorted_app_indices();
+        let row_width = body[0].width.saturating_sub(4) as usize;
+        let (current_width, latest_width) = version_column_widths(&self.catalog.apps);
+        let items: Vec<ListItem> = sorted_indices
             .iter()
-            .map(|app| {
-                let installed = app.effective_installed_version().unwrap_or("?");
-                let latest = app.latest_version.as_deref().unwrap_or("?");
-                let mut marker = String::new();
-                if app.update_available() {
-                    marker.push_str("  [update]");
-                }
-                if app.disabled {
-                    marker.push_str("  [disabled]");
-                }
-                ListItem::new(format!("{}  {installed} -> {latest}{marker}", app.name))
+            .map(|index| {
+                ListItem::new(app_row(
+                    &self.catalog.apps[*index],
+                    row_width,
+                    current_width,
+                    latest_width,
+                ))
             })
             .collect();
         let mut list_state = ListState::default();
@@ -745,7 +816,10 @@ impl TuiApp {
             .highlight_symbol("> ");
         frame.render_stateful_widget(list, body[0], &mut list_state);
 
-        let detail = match self.catalog.apps.get(self.selected) {
+        let detail = match sorted_indices
+            .get(self.selected)
+            .and_then(|index| self.catalog.apps.get(*index))
+        {
             Some(app) => {
                 let installed = app.effective_installed_version().unwrap_or("not detected");
                 let override_note = if app.installed_version.is_some() {
@@ -754,9 +828,9 @@ impl TuiApp {
                     ""
                 };
                 format!(
-                    "Name: {}\nSource: {}\nStatus: {}\nCLI: {}\nInstalled: {}{}\nLatest: {}\nLatest release date: {}\n\nRelease notes:\n{}\n\n{}",
+                    "Name: {}\nRepository: {}\nStatus: {}\nCLI: {}\nInstalled: {}{}\nLatest: {}\nLatest release date: {}\n\nRelease notes:\n{}\n\n{}",
                     app.name,
-                    app.source.label(),
+                    app.url,
                     if app.disabled { "disabled" } else { "enabled" },
                     app.executable
                         .as_deref()
@@ -786,7 +860,7 @@ impl TuiApp {
 
         let status = self.status.clone().unwrap_or_else(|| "Ready.".to_string());
         let footer = Paragraph::new(format!(
-            "q quit  a add  e edit  d disable  x delete\nc check  r check all  u update  l log\n{status}"
+            "q quit  a add  e edit  d disable  x delete  s settings\nc check  r check all  u update  l log\n{status}"
         ))
         .block(Block::default().borders(Borders::ALL).title("Controls"))
         .wrap(Wrap { trim: false });
@@ -806,6 +880,10 @@ impl TuiApp {
             self.draw_update_dialog(frame, index);
             return;
         }
+        if matches!(&self.mode, Mode::Settings) {
+            self.draw_settings_dialog(frame);
+            return;
+        }
         if matches!(&self.mode, Mode::LogView) {
             self.draw_log_dialog(frame);
             return;
@@ -823,6 +901,7 @@ impl TuiApp {
                 "Enter save  Esc cancel".to_string(),
             ),
             Mode::EditApp(_)
+            | Mode::Settings
             | Mode::RootPassword(_)
             | Mode::Updating(_)
             | Mode::LogView
@@ -884,6 +963,35 @@ impl TuiApp {
             );
             frame.render_widget(Paragraph::new(controls), chunks[1]);
         }
+    }
+
+    fn draw_settings_dialog(&mut self, frame: &mut Frame) {
+        let area = centered_rect(70, 40, frame.area());
+        let block = Block::default().borders(Borders::ALL).title("Settings");
+        let inner = block.inner(area);
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        frame.render_widget(
+            Paragraph::new(
+                "GitHub token (stored in config.toml)\nEmpty input clears the saved token.",
+            )
+            .wrap(Wrap { trim: false }),
+            chunks[0],
+        );
+        let masked = "*".repeat(self.input.chars().count());
+        let input = Paragraph::new(format!("> {masked}"))
+            .block(Block::default().borders(Borders::ALL).title("GitHub token"))
+            .style(Style::default().fg(Color::Yellow));
+        frame.render_widget(input, chunks[1]);
+        frame.render_widget(Paragraph::new("Enter save  Esc cancel"), chunks[2]);
     }
 
     fn draw_root_password_dialog(&mut self, frame: &mut Frame, index: usize) {
@@ -1046,6 +1154,105 @@ fn draw_update_progress(frame: &mut Frame, name: &str, progress: actions::Update
     );
 }
 
+fn app_row(
+    app: &TrackedApp,
+    width: usize,
+    current_width: usize,
+    latest_width: usize,
+) -> Line<'static> {
+    let installed = app.effective_installed_version().unwrap_or("?");
+    let current = ljust(installed, current_width);
+    let arrow = ljust("->", 3);
+    let latest = ljust(&latest_label(app), latest_width);
+    let version_block_width = current_width + 1 + 3 + latest_width;
+    let name = ljust(&app.name, width.saturating_sub(version_block_width));
+    let name_style = if app.disabled {
+        Style::default().fg(Color::DarkGray)
+    } else {
+        Style::default()
+    };
+    let status_style = version_style(app);
+    Line::from(vec![
+        Span::styled(name, name_style),
+        Span::styled(current, status_style),
+        Span::raw(" "),
+        Span::styled(arrow, Style::default().fg(Color::DarkGray)),
+        Span::styled(latest, status_style),
+    ])
+}
+
+fn latest_label(app: &TrackedApp) -> String {
+    let mut latest = app.latest_version.as_deref().unwrap_or("?").to_string();
+    if app.update_available() {
+        latest.push_str(" [update]");
+    }
+    if app.disabled {
+        latest.push_str(" [disabled]");
+    }
+    latest
+}
+
+fn version_column_widths(apps: &[TrackedApp]) -> (usize, usize) {
+    let current_width = apps
+        .iter()
+        .map(|app| {
+            app.effective_installed_version()
+                .unwrap_or("?")
+                .chars()
+                .count()
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let latest_width = apps
+        .iter()
+        .map(|app| latest_label(app).chars().count())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    (current_width, latest_width)
+}
+
+fn versions_match(installed: &str, latest: &str) -> bool {
+    if installed == latest {
+        return true;
+    }
+    if !installed
+        .chars()
+        .any(|character| character.is_ascii_digit())
+        || !latest.chars().any(|character| character.is_ascii_digit())
+    {
+        return false;
+    }
+    !is_newer(installed, latest) && !is_newer(latest, installed)
+}
+
+fn version_style(app: &TrackedApp) -> Style {
+    if app.disabled {
+        return Style::default().fg(Color::DarkGray);
+    }
+    if app.update_available() {
+        return Style::default().fg(Color::Yellow);
+    }
+    match (
+        app.effective_installed_version(),
+        app.latest_version.as_deref(),
+    ) {
+        (Some(installed), Some(latest)) if !versions_match(installed, latest) => {
+            Style::default().fg(Color::Red)
+        }
+        (Some(_), Some(_)) => Style::default().fg(Color::Green),
+        _ => Style::default().fg(Color::DarkGray),
+    }
+}
+
+fn ljust(value: &str, width: usize) -> String {
+    let mut result: String = value.chars().take(width).collect();
+    let padding = width.saturating_sub(result.chars().count());
+    result.push_str(&" ".repeat(padding));
+    result
+}
+
 fn release_date_label(value: Option<&str>) -> String {
     value
         .and_then(|value| value.split('T').next())
@@ -1055,14 +1262,8 @@ fn release_date_label(value: Option<&str>) -> String {
 }
 
 fn edit_input(app: &crate::model::TrackedApp) -> String {
-    match &app.source {
-        AppSource::Repository { url } => {
-            let executable = app.executable.as_deref().unwrap_or(&app.name);
-            format!("github {url} {executable} {}", app.version_flag)
-        }
-        AppSource::HomebrewFormula { name } => format!("formula {name}"),
-        AppSource::HomebrewCask { name } => format!("cask {name}"),
-    }
+    let executable = app.executable.as_deref().unwrap_or(&app.name);
+    format!("github {} {executable} {}", app.url, app.version_flag)
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -1171,6 +1372,189 @@ mod tests {
         assert!(!content.contains("Override:"));
         assert!(content.contains("Release notes:"));
         assert!(content.contains("Fixed bugs"));
+    }
+
+    #[test]
+    fn settings_masks_and_persists_github_token() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("obtineo-settings-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let previous_config_dir = std::env::var_os(catalog::CONFIG_DIR_VARIABLE);
+        std::env::set_var(catalog::CONFIG_DIR_VARIABLE, &directory);
+
+        let mut app = TuiApp {
+            catalog: Catalog::default(),
+            selected: 0,
+            mode: Mode::Normal,
+            input: String::new(),
+            override_input: String::new(),
+            edit_field: EditField::Application,
+            detail_scroll: 0,
+            log_scroll: 0,
+            status: None,
+            should_quit: false,
+            update_receiver: None,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_progress: None,
+            check_receiver: None,
+            update_password: None,
+        };
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Settings));
+        for character in "secret-token".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let content = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(content.contains("Settings"));
+        assert!(content.contains("************"));
+        assert!(!content.contains("secret-token"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.catalog.github_token.as_deref(), Some("secret-token"));
+        let path = directory.join("config.toml");
+        let loaded = catalog::load_from(&path).unwrap();
+        assert_eq!(loaded.github_token.as_deref(), Some("secret-token"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.input.clear();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let loaded = catalog::load_from(&path).unwrap();
+        assert_eq!(loaded.github_token, None);
+
+        if let Some(value) = previous_config_dir {
+            std::env::set_var(catalog::CONFIG_DIR_VARIABLE, value);
+        } else {
+            std::env::remove_var(catalog::CONFIG_DIR_VARIABLE);
+        }
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn ljust_pads_and_truncates_to_the_requested_width() {
+        assert_eq!(ljust("app", 6), "app   ");
+        assert_eq!(ljust("abcdef", 3), "abc");
+        assert_eq!(ljust("app", 0), "");
+    }
+
+    #[test]
+    fn app_rows_align_current_arrow_and_latest_columns() {
+        let mut first = TrackedApp::new(
+            "a".to_string(),
+            "https://github.com/owner/first".to_string(),
+            Some("1.0".to_string()),
+        );
+        first.latest_version = Some("2.0".to_string());
+        let mut second = TrackedApp::new(
+            "long-name".to_string(),
+            "https://github.com/owner/second".to_string(),
+            Some("10.0".to_string()),
+        );
+        second.latest_version = Some("v10.0".to_string());
+
+        let first_row = app_row(&first, 60, 5, 12);
+        let second_row = app_row(&second, 60, 5, 12);
+        let first_text: String = first_row
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(first_text.chars().count(), 60);
+        assert_eq!(first_row.spans.len(), 5);
+        assert_eq!(first_row.spans[1].content.chars().count(), 5);
+        assert_eq!(first_row.spans[3].content.as_ref(), "-> ");
+        assert_eq!(first_row.spans[4].content.chars().count(), 12);
+        assert_eq!(
+            first_row.spans[0].content.chars().count(),
+            second_row.spans[0].content.chars().count()
+        );
+        assert_eq!(
+            first_row.spans[1].content.chars().count(),
+            second_row.spans[1].content.chars().count()
+        );
+        assert_eq!(
+            first_row.spans[4].content.chars().count(),
+            second_row.spans[4].content.chars().count()
+        );
+    }
+
+    #[test]
+    fn apps_sort_updates_first_then_name_and_disabled_last() {
+        let mut catalog = Catalog::default();
+        for (name, installed, latest, disabled) in [
+            ("zeta", "1.0", "1.0", false),
+            ("alpha", "1.0", "2.0", false),
+            ("beta", "1.0", "2.0", true),
+            ("aardvark", "1.0", "1.0", false),
+            ("zulu", "1.0", "2.0", false),
+        ] {
+            let mut app = TrackedApp::new(
+                name.to_string(),
+                format!("https://github.com/owner/{name}"),
+                Some(installed.to_string()),
+            );
+            app.latest_version = Some(latest.to_string());
+            app.disabled = disabled;
+            catalog.apps.push(app);
+        }
+        let app = TuiApp {
+            catalog,
+            selected: 0,
+            mode: Mode::Normal,
+            input: String::new(),
+            override_input: String::new(),
+            edit_field: EditField::Application,
+            detail_scroll: 0,
+            log_scroll: 0,
+            status: None,
+            should_quit: false,
+            update_receiver: None,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_progress: None,
+            check_receiver: None,
+            update_password: None,
+        };
+        let names: Vec<String> = app
+            .sorted_app_indices()
+            .iter()
+            .map(|index| app.catalog.apps[*index].name.clone())
+            .collect();
+        assert_eq!(names, ["alpha", "zulu", "aardvark", "zeta", "beta"]);
+    }
+
+    #[test]
+    fn version_colors_distinguish_updates_mismatches_and_disabled_apps() {
+        let mut app = TrackedApp::new(
+            "repo".to_string(),
+            "https://github.com/owner/repo".to_string(),
+            Some("1.0".to_string()),
+        );
+        app.latest_version = Some("2.0".to_string());
+        assert_eq!(version_style(&app).fg, Some(Color::Yellow));
+        app.latest_version = Some("1.0".to_string());
+        assert_eq!(version_style(&app).fg, Some(Color::Green));
+        app.latest_version = Some("v1.0".to_string());
+        assert_eq!(version_style(&app).fg, Some(Color::Green));
+        app.latest_version = Some("1.0.0".to_string());
+        assert_eq!(version_style(&app).fg, Some(Color::Green));
+        app.latest_version = Some("0.9".to_string());
+        assert_eq!(version_style(&app).fg, Some(Color::Red));
+        app.disabled = true;
+        assert_eq!(version_style(&app).fg, Some(Color::DarkGray));
     }
 
     #[test]

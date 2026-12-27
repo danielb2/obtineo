@@ -1,5 +1,5 @@
 use crate::catalog;
-use crate::model::{AppSource, TrackedApp};
+use crate::model::TrackedApp;
 use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -46,27 +46,6 @@ pub fn detect_installed_version(app: &TrackedApp) -> Result<Option<String>, Stri
         return Err(error);
     }
 
-    // Older catalogs used Homebrew sources without an executable setting.
-    let (name, cask) = match &app.source {
-        AppSource::HomebrewFormula { name } => (name, false),
-        AppSource::HomebrewCask { name } => (name, true),
-        AppSource::Repository { .. } => return Ok(None),
-    };
-    let mut arguments = vec!["list", "--versions"];
-    if cask {
-        arguments.push("--cask");
-    }
-    arguments.push(name);
-    let output = run_command("brew", &arguments, true)?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        let mut fields = line.split_whitespace();
-        if fields.next() == Some(name.as_str()) {
-            if let Some(version) = fields.next() {
-                return Ok(Some(version.to_string()));
-            }
-        }
-    }
     Ok(None)
 }
 
@@ -330,32 +309,17 @@ fn perform_update_inner_with_progress<F>(
 where
     F: FnMut(UpdateProgress),
 {
-    match &app.source {
-        AppSource::HomebrewFormula { name } | AppSource::HomebrewCask { name } => {
-            let action = if app.effective_installed_version().is_some() {
-                "upgrade"
-            } else {
-                "install"
-            };
-            on_progress(UpdateProgress::Installing);
-            run_command("brew", &[action, name], true)?;
-            on_progress(UpdateProgress::Verifying);
-            Ok(format!("{name} {action} completed."))
-        }
-        AppSource::Repository { .. } => {
-            let url = app
-                .asset_url
-                .as_deref()
-                .ok_or_else(|| "Check this application for updates first.".to_string())?;
-            let name = app.asset_name.as_deref().unwrap_or("release-asset");
-            let path = download_with_progress(url, name, |downloaded, total| {
-                on_progress(UpdateProgress::Downloading { downloaded, total });
-            })?;
-            let message = install_asset_with_progress(&path, app, on_progress)?;
-            on_progress(UpdateProgress::Verifying);
-            Ok(format!("Installed {}. {message}", app.name))
-        }
-    }
+    let url = app
+        .asset_url
+        .as_deref()
+        .ok_or_else(|| "Check this application for updates first.".to_string())?;
+    let name = app.asset_name.as_deref().unwrap_or("release-asset");
+    let path = download_with_progress(url, name, |downloaded, total| {
+        on_progress(UpdateProgress::Downloading { downloaded, total });
+    })?;
+    let message = install_asset_with_progress(&path, app, on_progress)?;
+    on_progress(UpdateProgress::Verifying);
+    Ok(format!("Installed {}. {message}", app.name))
 }
 
 thread_local! {

@@ -12,6 +12,8 @@ by Obtainium and Updainium. It does not connect to or modify either project.
 - Automatic installed-version detection and manual overrides in the edit dialog.
 - macOS app-bundle detection using the same plist-based approach as Updainium.
 - Edit, delete, disable, and re-enable applications.
+- Updates sort first, apps sort alphabetically, and disabled apps sort last.
+  Version columns align to the window edge and use status colors.
 - Update progress indication, persistent logs, and explicit confirmation.
 - A local TOML catalog and keyboard-driven Ratatui dialogs.
 
@@ -19,6 +21,14 @@ by Obtainium and Updainium. It does not connect to or modify either project.
 
 ```sh
 cargo run
+```
+
+Print the version without launching the TUI:
+
+```sh
+obtineo --version
+# or
+obtineo -v
 ```
 
 ## Controls
@@ -31,6 +41,7 @@ cargo run
 - `x` or Delete: delete after confirmation
 - `c`: check the selected application
 - `r`: check all enabled applications
+- `s`: open settings and edit the GitHub token
 - `u`: update after confirmation
 - `Esc`: cancel the active download or installation
 - `l`: open the selected application's update log
@@ -73,6 +84,14 @@ Release asset types such as DMG, PKG, and app ZIP files inform this detection.
 Obtineo uses GitHub’s API. It tries the latest release first, then tags, then
 commits, so repositories without release assets can still be tracked. Release
 assets are scored using the current OS and CPU architecture.
+
+Press `s` to open Settings and enter a GitHub token. The token is saved as
+`github_token` in `config.toml`; enter an empty value and press Enter to clear
+it. Saved tokens take precedence over `GITHUB_TOKEN` and `GH_TOKEN`. If no
+saved or environment token exists, Obtineo uses `gh auth token` when GitHub CLI
+is installed and authenticated. This avoids the unauthenticated 60-request
+hourly limit; without any token, requests remain unauthenticated. Press `r`
+after saving to refresh all enabled applications.
 
 After confirmation, Obtineo displays staged download, extraction, and installation
 progress and installs the asset instead of merely opening it. Root-required installs
