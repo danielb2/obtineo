@@ -192,22 +192,29 @@ fn get_json(url: &str, configured_token: Option<&str>) -> Result<Value, String> 
 
 fn select_asset(release: &Value) -> Option<(String, String)> {
     let (platform, architecture) = current_platform();
-    select_asset_for(release, platform, architecture)
+    select_asset_for_with_musl(release, platform, architecture, cfg!(target_env = "musl"))
 }
 
-fn select_asset_for(
+fn select_asset_for_with_musl(
     release: &Value,
     platform: &str,
     architecture: &str,
+    musl: bool,
 ) -> Option<(String, String)> {
     let assets = release.get("assets")?.as_array()?;
     assets
         .iter()
+        .filter(|asset| {
+            asset
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !is_metadata_asset(name))
+        })
         .filter_map(|asset| {
             let name = asset.get("name")?.as_str()?;
             let url = asset.get("browser_download_url")?.as_str()?;
             Some((
-                asset_score(name, platform, architecture),
+                asset_score(name, platform, architecture, musl),
                 url.to_string(),
                 name.to_string(),
             ))
@@ -231,7 +238,22 @@ fn current_platform() -> (&'static str, &'static str) {
     (platform, architecture)
 }
 
-fn asset_score(name: &str, platform: &str, architecture: &str) -> i32 {
+fn is_metadata_asset(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        ".sha256",
+        ".sha512",
+        ".sha1",
+        ".md5",
+        ".sha256sum",
+        ".sig",
+        ".asc",
+    ]
+    .iter()
+    .any(|extension| name.ends_with(extension))
+}
+
+fn asset_score(name: &str, platform: &str, architecture: &str, musl: bool) -> i32 {
     let name = name.to_ascii_lowercase();
     let platform_tokens: &[&str] = match platform {
         "macos" => &["macos", "darwin", "apple", "osx"],
@@ -266,6 +288,20 @@ fn asset_score(name: &str, platform: &str, architecture: &str) -> i32 {
         score += 5;
     } else {
         score -= 3;
+    }
+    if platform == "linux" {
+        if musl == name.contains("musl") {
+            score += 8;
+        } else {
+            score -= 8;
+        }
+    }
+    if platform == "linux"
+        && [".tar.gz", ".tgz", ".tar.xz", ".txz"]
+            .iter()
+            .any(|extension| name.ends_with(extension))
+    {
+        score += 8;
     }
     if [
         ".dmg",
@@ -328,6 +364,33 @@ mod tests {
     }
 
     #[test]
+    fn ignores_checksum_assets_and_prefers_tar_archive() {
+        let release = json!({
+            "assets": [
+                {"name": "obtineo-v0.3.0-linux-x86_64.tar.gz", "browser_download_url": "https://example.com/archive"},
+                {"name": "obtineo-v0.3.0-linux-x86_64.tar.gz.sha256", "browser_download_url": "https://example.com/checksum"}
+            ]
+        });
+        let (_, name) = select_asset_for_with_musl(&release, "linux", "x86_64", false).unwrap();
+        assert_eq!(name, "obtineo-v0.3.0-linux-x86_64.tar.gz");
+    }
+
+    #[test]
+    fn prefers_musl_archive_on_alpine() {
+        let release = json!({
+            "assets": [
+                {"name": "obtineo-v0.3.0-linux-x86_64.tar.gz", "browser_download_url": "https://example.com/gnu"},
+                {"name": "obtineo-v0.3.0-linux-x86_64-musl.tar.gz", "browser_download_url": "https://example.com/musl"},
+                {"name": "obtineo-v0.3.0-linux-x86_64-musl.tar.gz.sha256", "browser_download_url": "https://example.com/checksum"}
+            ]
+        });
+        let (_, name) = select_asset_for_with_musl(&release, "linux", "x86_64", true).unwrap();
+        assert_eq!(name, "obtineo-v0.3.0-linux-x86_64-musl.tar.gz");
+        let (_, name) = select_asset_for_with_musl(&release, "linux", "x86_64", false).unwrap();
+        assert_eq!(name, "obtineo-v0.3.0-linux-x86_64.tar.gz");
+    }
+
+    #[test]
     fn prefers_a_compatible_asset() {
         let release = json!({
             "assets": [
@@ -335,7 +398,7 @@ mod tests {
                 {"name": "app-macos-arm64.dmg", "browser_download_url": "https://example.com/macos"}
             ]
         });
-        let (_, name) = select_asset_for(&release, "macos", "arm64").unwrap();
+        let (_, name) = select_asset_for_with_musl(&release, "macos", "arm64", false).unwrap();
         assert_eq!(name, "app-macos-arm64.dmg");
     }
 
@@ -348,7 +411,7 @@ mod tests {
                 {"name": "fish-4.10.0.pkg", "browser_download_url": "https://example.com/pkg"}
             ]
         });
-        let (_, name) = select_asset_for(&release, "macos", "arm64").unwrap();
+        let (_, name) = select_asset_for_with_musl(&release, "macos", "arm64", false).unwrap();
         assert_eq!(name, "fish-4.10.0.pkg");
     }
 }

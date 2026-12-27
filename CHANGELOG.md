@@ -2,6 +2,12 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.3.1 - 2026-12-27
+
+### Fixes
+- Excluded checksum and signature files from installer asset selection so updates choose the correct tar archive.
+- Preferred musl binaries on Alpine while preserving GNU and macOS asset selection.
+
 ## 0.3.0 - 2026-12-27
 
 ### Features
