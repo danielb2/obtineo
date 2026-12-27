@@ -12,9 +12,10 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
+use std::collections::VecDeque;
 use std::io::{self, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -422,29 +423,47 @@ impl TuiApp {
         if indices.is_empty() || self.check_receiver.is_some() {
             return;
         }
-        let apps = self.catalog.apps.clone();
+        let worker_count = indices.len().clamp(1, 4);
+        let apps = Arc::new(self.catalog.apps.clone());
+        let queue = Arc::new(Mutex::new(VecDeque::from(indices)));
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            for index in indices {
-                let Some(mut app) = apps.get(index).cloned() else {
-                    continue;
-                };
-                let result = checker::check_app(&app);
-                if let Ok(check) = &result {
-                    app.asset_url = check.asset_url.clone();
-                    app.asset_name = check.asset_name.clone();
-                }
-                let detected = actions::detect_installed_version(&app).ok().flatten();
-                if sender
-                    .send(CheckMessage::Finished {
-                        index,
-                        detected,
-                        result,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+            let mut workers = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let apps = Arc::clone(&apps);
+                let queue = Arc::clone(&queue);
+                let sender = sender.clone();
+                workers.push(thread::spawn(move || loop {
+                    let index = {
+                        let mut queue = queue.lock().unwrap();
+                        queue.pop_front()
+                    };
+                    let Some(index) = index else {
+                        break;
+                    };
+                    let Some(mut app) = apps.get(index).cloned() else {
+                        continue;
+                    };
+                    let result = checker::check_app(&app);
+                    if let Ok(check) = &result {
+                        app.asset_url = check.asset_url.clone();
+                        app.asset_name = check.asset_name.clone();
+                    }
+                    let detected = actions::detect_installed_version(&app).ok().flatten();
+                    if sender
+                        .send(CheckMessage::Finished {
+                            index,
+                            detected,
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
             }
         });
         self.check_receiver = Some(receiver);

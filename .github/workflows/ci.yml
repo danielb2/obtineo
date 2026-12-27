@@ -48,16 +48,24 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build Alpine musl binary
+      - name: Install musl toolchain
         if: ${{ matrix.alpine }}
         run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Configure musl linker
+        if: ${{ matrix.alpine }}
+        shell: bash
+        run: |
           set -euo pipefail
-          image="messense/rust-musl-builder:${{ matrix.target }}"
-          docker run --rm -v "$PWD:/work" -w /work "$image" \
-            cargo build --release --locked --target "${{ matrix.target }}"
+          target="${{ matrix.target }}"
+          cc_env="CC_${target//-/_}"
+          linker_env="CARGO_TARGET_$(echo "$target" | tr '[:lower:]-' '[:upper:]_')_LINKER"
+          echo "${cc_env}=musl-gcc" >> "$GITHUB_ENV"
+          echo "${linker_env}=musl-gcc" >> "$GITHUB_ENV"
 
       - name: Build native binary
-        if: ${{ !matrix.alpine }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Test
