@@ -6,13 +6,13 @@ by Obtainium and Updainium. It does not connect to or modify either project.
 ## Features
 
 - Add any GitHub repository by pasting its URL.
-- Automatic CLI executable/version-flag inference, with manual overrides.
-- Automatic installed-version detection and manual version overrides.
+- Automatic release checks on add/edit and for missing data at startup.
+- Release notes in the details pane, with scrolling for long notes.
+- Automatic installed-version detection and manual overrides in the edit dialog.
+- macOS app-bundle detection using the same plist-based approach as Updainium.
 - Edit, delete, disable, and re-enable applications.
-- GitHub release, tag, and commit checks, automatically run on add/edit and
-  for missing release data at startup.
+- Update progress indication, persistent logs, and explicit confirmation.
 - A local TOML catalog and keyboard-driven Ratatui dialogs.
-- Explicit confirmation before updates and deletion.
 
 ## Run
 
@@ -25,13 +25,15 @@ cargo run
 - `q`: quit
 - `j` / `k` or arrow keys: move between applications
 - `a`: open the add-application dialog
-- `e`: edit the selected application
+- `e`: edit the selected application (Tab switches between CLI and override fields)
 - `d`: disable or enable the selected application
-- `x` or Delete: delete the selected application after confirmation
+- `x` or Delete: delete after confirmation
 - `c`: check the selected application
 - `r`: check all enabled applications
-- `u`: update the selected application after confirmation
-- `v`: edit the installed-version override
+- `u`: update after confirmation
+- `Esc`: cancel the active download or installation
+- `l`: open the selected application's update log
+- `[` / `]` or Page Up / Page Down: scroll the details pane or log viewer
 
 ## Adding an application
 
@@ -47,41 +49,46 @@ Optional explicit settings are also accepted:
 github <github-url> [executable] [version-flag]
 ```
 
-For example:
-
-```text
-github https://github.com/fish-shell/fish-shell fish --version
-github https://github.com/tmux/tmux tmux -V
-```
-
 Known conventions are inferred from the repository URL. Fish uses `fish
 --version`, and Tmux uses `tmux -V`. Other repositories default to the
 repository name as the executable and `-v` as the version flag. Press `e` to
 override these settings later.
 
-The installed-version dialog accepts a manual override. Leave it empty to use
-the automatically detected version again. The dashboard shows one effective
-**Installed** value; automatic detection and manual overrides remain separate
-internally so either can be changed without losing the other.
+The edit dialog also contains the installed-version override. Leave the
+override empty to use the automatically detected version again. The dashboard
+shows one effective **Installed** value.
+
+## Installed-version detection
+
+On macOS, Obtineo follows Updainium’s approach: it scans installed app bundles
+in `/Applications`, `/System/Applications`, `/System/Applications/Utilities`,
+and `~/Applications`. It matches normalized repository, executable, bundle
+name, display name, and bundle identifier values, then reads
+`CFBundleShortVersionString` or `CFBundleVersion` from `Contents/Info.plist`.
+Release asset types such as DMG, PKG, and app ZIP files inform this detection.
 
 ## Update behavior
 
-Obtineo uses GitHub's API. It tries the latest release first, then tags, then
+Obtineo uses GitHub’s API. It tries the latest release first, then tags, then
 commits, so repositories without release assets can still be tracked. Release
-assets are scored using the current OS and CPU architecture. The selected asset
-is downloaded and opened with the platform opener after confirmation. Review
-the installer before running it.
+assets are scored using the current OS and CPU architecture.
 
-When an executable is configured, Obtineo runs it with the configured version
-flag and extracts the version from its output.
+After confirmation, Obtineo displays staged download, extraction, and installation
+progress and installs the asset instead of merely opening it. Root-required installs
+open a centered, masked password modal and authenticate with `sudo -S`. Existing downloads
+are reused from the cache instead of being downloaded again. Supported handlers
+include macOS DMG/PKG/app
+archives, Windows MSI/EXE installers, Linux DEB/RPM/AppImage packages, and
+binary archives. The result is shown in the interface and appended to the log.
 
 ## XDG storage
 
-On non-Windows platforms, Obtineo follows the XDG base-directory conventions:
+On non-Windows platforms, Obtineo follows XDG base-directory conventions:
 
 ```text
 Config:    ~/.config/obtineo/config.toml
 Downloads: ~/.local/share/obtineo/downloads
+Logs:      ~/.local/share/obtineo/logs/<app>/install.log
 ```
 
 `XDG_CONFIG_HOME` and `XDG_DATA_HOME` override the respective base directories.

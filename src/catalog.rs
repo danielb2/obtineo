@@ -41,6 +41,29 @@ pub fn download_dir() -> PathBuf {
     data_dir().join("downloads")
 }
 
+pub fn log_path() -> PathBuf {
+    data_dir().join("logs").join("obtineo.log")
+}
+
+pub fn log_path_for_app(app_name: &str) -> PathBuf {
+    let safe_name: String = app_name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let directory = if safe_name.is_empty() {
+        "unknown".to_string()
+    } else {
+        safe_name
+    };
+    data_dir().join("logs").join(directory).join("install.log")
+}
+
 pub fn load() -> Result<Catalog, String> {
     let path = catalog_path();
     if path.exists() {
@@ -200,5 +223,14 @@ mod tests {
         assert_eq!(loaded.apps.len(), 1);
         assert_eq!(loaded.apps[0].name, "tmux");
         fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn per_app_log_paths_are_distinct() {
+        let fish = log_path_for_app("fish");
+        let joplin = log_path_for_app("Joplin");
+        assert_ne!(fish, joplin);
+        assert!(fish.ends_with("install.log"));
+        assert!(joplin.ends_with("install.log"));
     }
 }

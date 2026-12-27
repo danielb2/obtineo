@@ -52,6 +52,8 @@ pub struct TrackedApp {
     #[serde(default)]
     pub detected_version: Option<String>,
     #[serde(default)]
+    pub release_notes: Option<String>,
+    #[serde(default)]
     pub disabled: bool,
     pub latest_version: Option<String>,
     pub asset_url: Option<String>,
@@ -69,6 +71,7 @@ impl TrackedApp {
             version_flag: default_version_flag(),
             installed_version,
             detected_version: None,
+            release_notes: None,
             disabled: false,
             latest_version: None,
             asset_url: None,
@@ -81,6 +84,13 @@ impl TrackedApp {
         self.installed_version
             .as_deref()
             .or(self.detected_version.as_deref())
+    }
+
+    pub fn is_macos_app(&self) -> bool {
+        self.asset_name.as_deref().is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name.ends_with(".dmg") || name.ends_with(".pkg") || name.ends_with(".app.zip")
+        })
     }
 
     pub fn update_available(&self) -> bool {
@@ -317,6 +327,15 @@ mod tests {
         assert!(app.update_available());
         app.disabled = true;
         assert!(!app.update_available());
+    }
+
+    #[test]
+    fn identifies_macos_app_assets() {
+        let mut app = parse_add_input("https://github.com/joplin/joplin").unwrap();
+        app.asset_name = Some("Joplin-3.4.5.dmg".to_string());
+        assert!(app.is_macos_app());
+        app.asset_name = Some("Joplin-3.4.5-linux.AppImage".to_string());
+        assert!(!app.is_macos_app());
     }
 
     #[test]

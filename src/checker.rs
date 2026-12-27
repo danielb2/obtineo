@@ -1,11 +1,13 @@
 use crate::model::{AppSource, TrackedApp};
 use serde_json::Value;
+use std::time::Duration;
 use url::Url;
 
 pub struct CheckResult {
     pub latest_version: String,
     pub asset_url: Option<String>,
     pub asset_name: Option<String>,
+    pub release_notes: Option<String>,
 }
 
 pub fn check_app(app: &TrackedApp) -> Result<CheckResult, String> {
@@ -29,6 +31,7 @@ fn check_repository(repository_url: &str) -> Result<CheckResult, String> {
                 latest_version,
                 asset_url,
                 asset_name,
+                release_notes: release_notes(&release),
             });
         }
     }
@@ -39,6 +42,7 @@ fn check_repository(repository_url: &str) -> Result<CheckResult, String> {
                 latest_version,
                 asset_url: None,
                 asset_name: None,
+                release_notes: None,
             });
         }
     }
@@ -55,6 +59,7 @@ fn check_repository(repository_url: &str) -> Result<CheckResult, String> {
         latest_version,
         asset_url: None,
         asset_name: None,
+        release_notes: None,
     })
 }
 
@@ -89,6 +94,13 @@ fn release_version(release: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn release_notes(release: &Value) -> Option<String> {
+    release
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 fn first_tag(tags: &Value) -> Option<String> {
     tags.as_array()?
         .first()?
@@ -108,11 +120,16 @@ fn check_homebrew(name: &str, cask: bool) -> Result<CheckResult, String> {
         latest_version,
         asset_url: None,
         asset_name: None,
+        release_notes: None,
     })
 }
 
 fn get_json(url: &str) -> Result<Value, String> {
-    let response = ureq::get(url)
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .build();
+    let response = agent
+        .get(url)
         .set("User-Agent", "obtineo/0.1")
         .set("Accept", "application/json")
         .call()
@@ -194,7 +211,19 @@ fn asset_score(name: &str, platform: &str, architecture: &str) -> i32 {
     if platform_tokens.iter().any(|token| name.contains(token)) {
         score += 10;
     } else {
-        score -= 15;
+        score -= 30;
+    }
+    let platform_extensions: &[&str] = match platform {
+        "macos" => &[".pkg", ".dmg", ".app.zip"],
+        "windows" => &[".exe", ".msi"],
+        "linux" => &[".appimage", ".deb", ".rpm"],
+        _ => &[],
+    };
+    if platform_extensions
+        .iter()
+        .any(|extension| name.ends_with(extension))
+    {
+        score += 10;
     }
     if architecture_tokens.iter().any(|token| name.contains(token)) {
         score += 5;
@@ -214,6 +243,9 @@ fn asset_score(name: &str, platform: &str, architecture: &str) -> i32 {
     .iter()
     .any(|extension| name.ends_with(extension))
     {
+        score += 2;
+    }
+    if name.ends_with(".pkg") {
         score += 2;
     }
     if name.contains("source") {
@@ -245,5 +277,18 @@ mod tests {
         });
         let (_, name) = select_asset_for(&release, "macos", "arm64").unwrap();
         assert_eq!(name, "app-macos-arm64.dmg");
+    }
+
+    #[test]
+    fn prefers_macos_package_over_linux_archive() {
+        let release = json!({
+            "assets": [
+                {"name": "fish-4.10.0-linux-aarch64.tar.xz", "browser_download_url": "https://example.com/linux"},
+                {"name": "fish-4.10.0.app.zip", "browser_download_url": "https://example.com/app"},
+                {"name": "fish-4.10.0.pkg", "browser_download_url": "https://example.com/pkg"}
+            ]
+        });
+        let (_, name) = select_asset_for(&release, "macos", "arm64").unwrap();
+        assert_eq!(name, "fish-4.10.0.pkg");
     }
 }

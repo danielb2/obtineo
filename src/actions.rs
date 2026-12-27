@@ -1,20 +1,49 @@
 use crate::catalog;
 use crate::model::{AppSource, TrackedApp};
-use std::fs::File;
+use std::cell::RefCell;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn detect_installed_version(app: &TrackedApp) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    if app.is_macos_app() {
+        if let Some(version) = detect_macos_app_version(app) {
+            return Ok(Some(version));
+        }
+    }
+
+    let mut command_error = None;
     if let Some(executable) = app.executable.as_deref() {
         let version_flag = if app.version_flag.is_empty() {
             "-v"
         } else {
             app.version_flag.as_str()
         };
-        let output = run_command(executable, &[version_flag], false)?;
-        return Ok(parse_version_output(&String::from_utf8_lossy(
-            &output.stdout,
-        )));
+        match run_command(executable, &[version_flag], false) {
+            Ok(output) => {
+                if let Some(version) =
+                    parse_version_output(&String::from_utf8_lossy(&output.stdout))
+                {
+                    return Ok(Some(version));
+                }
+            }
+            Err(error) => command_error = Some(error),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(version) = detect_macos_app_version(app) {
+        return Ok(Some(version));
+    }
+
+    if let Some(error) = command_error {
+        return Err(error);
     }
 
     // Older catalogs used Homebrew sources without an executable setting.
@@ -39,6 +68,141 @@ pub fn detect_installed_version(app: &TrackedApp) -> Result<Option<String>, Stri
         }
     }
     Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_app_version(app: &TrackedApp) -> Option<String> {
+    let names = app_bundle_names(app);
+    for directory in macos_app_directories() {
+        for name in &names {
+            let bundle = directory.join(format!("{name}.app"));
+            if let Some(version) = read_app_version(&bundle) {
+                return Some(version);
+            }
+        }
+    }
+
+    let normalized_names = normalized_app_names(app);
+    for directory in macos_app_directories() {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("app")
+                || !path.is_dir()
+            {
+                continue;
+            }
+            let info = path.join("Contents/Info.plist");
+            let bundle_names = [
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                read_plist_value(&info, "CFBundleDisplayName").unwrap_or_default(),
+                read_plist_value(&info, "CFBundleName").unwrap_or_default(),
+                read_plist_value(&info, "CFBundleIdentifier").unwrap_or_default(),
+            ];
+            if bundle_names
+                .iter()
+                .any(|name| normalized_names.contains(&normalize_app_name(name)))
+            {
+                if let Some(version) = read_app_version(&path) {
+                    return Some(version);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_app_directories() -> Vec<PathBuf> {
+    let mut directories = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Applications/Utilities"),
+    ];
+    directories.push(home_dir().join("Applications"));
+    directories
+}
+
+#[cfg(target_os = "macos")]
+fn app_bundle_names(app: &TrackedApp) -> Vec<String> {
+    let mut names = Vec::new();
+    for value in [
+        app.name.as_str(),
+        app.executable.as_deref().unwrap_or(&app.name),
+    ] {
+        for name in [value.to_string(), capitalize(value)] {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+#[cfg(target_os = "macos")]
+fn capitalize(value: &str) -> String {
+    let mut characters = value.chars();
+    match characters.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + characters.as_str(),
+        None => String::new(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn normalized_app_names(app: &TrackedApp) -> Vec<String> {
+    let mut names = app_bundle_names(app);
+    if let Some(asset) = &app.asset_name {
+        if let Some(stem) = Path::new(asset).file_stem().and_then(|stem| stem.to_str()) {
+            names.push(stem.to_string());
+            for token in stem.split(|character: char| !character.is_ascii_alphanumeric()) {
+                if token.len() >= 2 {
+                    names.push(token.to_string());
+                }
+            }
+        }
+    }
+    names
+        .iter()
+        .map(|name| normalize_app_name(name))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn normalize_app_name(name: &str) -> String {
+    name.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn read_app_version(bundle: &Path) -> Option<String> {
+    let info = bundle.join("Contents/Info.plist");
+    for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+        if let Some(version) = read_plist_value(&info, key) {
+            return Some(version);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_plist_value(info: &Path, key: &str) -> Option<String> {
+    let info = info.to_str()?;
+    let output = Command::new("defaults")
+        .args(["read", info, key])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
 }
 
 fn parse_version_output(output: &str) -> Option<String> {
@@ -74,7 +238,98 @@ fn clean_version(token: &str) -> Option<String> {
     }
 }
 
-pub fn perform_update(app: &TrackedApp) -> Result<String, String> {
+#[derive(Clone, Copy, Debug)]
+pub enum UpdateProgress {
+    Downloading { downloaded: u64, total: Option<u64> },
+    Extracting,
+    Installing,
+    Verifying,
+}
+
+impl UpdateProgress {
+    pub fn ratio(&self) -> f64 {
+        match self {
+            Self::Downloading { downloaded, total } => match total {
+                Some(total) if *total > 0 => {
+                    0.05 + 0.35 * (*downloaded as f64 / *total as f64).min(1.0)
+                }
+                _ => 0.2,
+            },
+            Self::Extracting => 0.5,
+            Self::Installing => 0.75,
+            Self::Verifying => 0.9,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Downloading { downloaded, total } => match total {
+                Some(total) => format!(
+                    "Downloading {} / {}",
+                    format_bytes(*downloaded),
+                    format_bytes(*total)
+                ),
+                None => format!("Downloading {}", format_bytes(*downloaded)),
+            },
+            Self::Extracting => "Extracting archive".to_string(),
+            Self::Installing => "Installing application".to_string(),
+            Self::Verifying => "Verifying update".to_string(),
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.1} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn perform_update_cancellable<F>(
+    app: &TrackedApp,
+    cancel: Arc<AtomicBool>,
+    password: Option<String>,
+    on_progress: F,
+) -> Result<String, String>
+where
+    F: FnMut(UpdateProgress),
+{
+    set_active_cancel(cancel);
+    set_active_password(password);
+    let result = perform_update_with_progress(app, on_progress);
+    clear_active_password();
+    clear_active_cancel();
+    result
+}
+
+pub fn perform_update_with_progress<F>(
+    app: &TrackedApp,
+    mut on_progress: F,
+) -> Result<String, String>
+where
+    F: FnMut(UpdateProgress),
+{
+    set_active_app_log(&app.name);
+    log_event(&format!("Update started for {}.", app.name));
+    let result = perform_update_inner_with_progress(app, &mut on_progress);
+    match &result {
+        Ok(message) => log_event(message),
+        Err(error) => log_event(&format!("Update failed for {}: {error}", app.name)),
+    }
+    clear_active_app_log();
+    result
+}
+
+fn perform_update_inner_with_progress<F>(
+    app: &TrackedApp,
+    on_progress: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(UpdateProgress),
+{
     match &app.source {
         AppSource::HomebrewFormula { name } | AppSource::HomebrewCask { name } => {
             let action = if app.effective_installed_version().is_some() {
@@ -82,7 +337,9 @@ pub fn perform_update(app: &TrackedApp) -> Result<String, String> {
             } else {
                 "install"
             };
+            on_progress(UpdateProgress::Installing);
             run_command("brew", &[action, name], true)?;
+            on_progress(UpdateProgress::Verifying);
             Ok(format!("{name} {action} completed."))
         }
         AppSource::Repository { .. } => {
@@ -91,36 +348,205 @@ pub fn perform_update(app: &TrackedApp) -> Result<String, String> {
                 .as_deref()
                 .ok_or_else(|| "Check this application for updates first.".to_string())?;
             let name = app.asset_name.as_deref().unwrap_or("release-asset");
-            let path = download(url, name)?;
-            open_path(&path)?;
-            Ok(format!("Downloaded and opened {}.", path.display()))
+            let path = download_with_progress(url, name, |downloaded, total| {
+                on_progress(UpdateProgress::Downloading { downloaded, total });
+            })?;
+            let message = install_asset_with_progress(&path, app, on_progress)?;
+            on_progress(UpdateProgress::Verifying);
+            Ok(format!("Installed {}. {message}", app.name))
         }
     }
 }
 
+thread_local! {
+    static ACTIVE_APP_LOG: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    static ACTIVE_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static ACTIVE_PASSWORD: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn set_active_password(password: Option<String>) {
+    ACTIVE_PASSWORD.with(|active| {
+        *active.borrow_mut() = password;
+    });
+}
+
+fn clear_active_password() {
+    ACTIVE_PASSWORD.with(|active| {
+        *active.borrow_mut() = None;
+    });
+}
+
+fn active_password() -> Option<String> {
+    ACTIVE_PASSWORD.with(|active| active.borrow().clone())
+}
+
+fn set_active_cancel(cancel: Arc<AtomicBool>) {
+    ACTIVE_CANCEL.with(|active| {
+        *active.borrow_mut() = Some(cancel);
+    });
+}
+
+fn clear_active_cancel() {
+    ACTIVE_CANCEL.with(|active| {
+        *active.borrow_mut() = None;
+    });
+}
+
+fn cancellation_requested() -> bool {
+    ACTIVE_CANCEL.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::SeqCst))
+    })
+}
+
+fn set_active_app_log(app_name: &str) {
+    ACTIVE_APP_LOG.with(|active| {
+        *active.borrow_mut() = Some(app_name.to_string());
+    });
+}
+
+fn clear_active_app_log() {
+    ACTIVE_APP_LOG.with(|active| {
+        *active.borrow_mut() = None;
+    });
+}
+
+fn log_event(message: &str) {
+    let path = ACTIVE_APP_LOG.with(|active| {
+        active
+            .borrow()
+            .as_deref()
+            .map(catalog::log_path_for_app)
+            .unwrap_or_else(catalog::log_path)
+    });
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(file, "[{timestamp}] {message}");
+}
+
 fn run_command(program: &str, arguments: &[&str], no_auto_update: bool) -> Result<Output, String> {
+    run_command_with_input(program, arguments, no_auto_update, None)
+}
+
+fn run_command_with_input(
+    program: &str,
+    arguments: &[&str],
+    no_auto_update: bool,
+    input: Option<String>,
+) -> Result<Output, String> {
+    log_event(&format!("Running {program} {}", arguments.join(" ")));
     let mut command = Command::new(program);
     command.args(arguments);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
     if no_auto_update {
         command.env("HOMEBREW_NO_AUTO_UPDATE", "1");
     }
-    let output = command
-        .output()
+    let mut child = command
+        .spawn()
         .map_err(|error| format!("Could not run {program}: {error}"))?;
+    if let Some(password) = input {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("Could not open {program} input."))?;
+        writeln!(stdin, "{password}")
+            .map_err(|error| format!("Could not send password to {program}: {error}"))?;
+    }
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("Could not capture {program} output."))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("Could not capture {program} errors."))?;
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+            .unwrap_or_default()
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+            .unwrap_or_default()
+    });
+
+    loop {
+        if cancellation_requested() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            log_event("Update cancelled.");
+            return Err("Update cancelled.".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Could not wait for {program}: {error}"));
+            }
+        }
+    }
+    let status = child.wait().map_err(|error| error.to_string())?;
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let output = Output {
+        status,
+        stdout,
+        stderr,
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("{program} exited with {}.", output.status)
-        } else {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let error = if !stderr.is_empty() {
             format!("{program} failed: {stderr}")
-        });
+        } else if !stdout.is_empty() {
+            format!("{program} failed: {stdout}")
+        } else {
+            format!("{program} exited with {}.", output.status)
+        };
+        log_event(&error);
+        return Err(error);
     }
+    log_event(&format!("{program} completed successfully."));
     Ok(output)
 }
 
-fn download(url: &str, name: &str) -> Result<PathBuf, String> {
+fn download_with_progress<F>(url: &str, name: &str, mut on_progress: F) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    if cancellation_requested() {
+        return Err("Update cancelled.".to_string());
+    }
     let directory = catalog::download_dir();
-    std::fs::create_dir_all(&directory)
+    fs::create_dir_all(&directory)
         .map_err(|error| format!("Could not create {}: {error}", directory.display()))?;
     let safe_name: String = name
         .chars()
@@ -137,39 +563,466 @@ fn download(url: &str, name: &str) -> Result<PathBuf, String> {
     } else {
         &safe_name
     });
-    let response = ureq::get(url)
+    if let Ok(metadata) = fs::metadata(&path) {
+        if metadata.is_file() && metadata.len() > 0 {
+            let size = metadata.len();
+            on_progress(size, Some(size));
+            log_event(&format!("Using cached download {}.", path.display()));
+            return Ok(path);
+        }
+    }
+    log_event(&format!("Downloading {url} to {}.", path.display()));
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .build();
+    let response = agent
+        .get(url)
         .set("User-Agent", "obtineo/0.1")
         .call()
         .map_err(|error| format!("Could not download {url}: {error}"))?;
+    let total = response
+        .header("Content-Length")
+        .and_then(|value| value.parse::<u64>().ok());
+    on_progress(0, total);
     let mut reader = response.into_reader();
     let mut file = File::create(&path)
         .map_err(|error| format!("Could not create {}: {error}", path.display()))?;
-    std::io::copy(&mut reader, &mut file)
-        .map_err(|error| format!("Could not save {}: {error}", path.display()))?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    loop {
+        if cancellation_requested() {
+            return Err("Update cancelled.".to_string());
+        }
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("Could not download {url}: {error}"))?;
+        if count == 0 {
+            break;
+        }
+        file.write_all(&buffer[..count])
+            .map_err(|error| format!("Could not save {}: {error}", path.display()))?;
+        downloaded += count as u64;
+        on_progress(downloaded, total);
+    }
+    log_event(&format!(
+        "Downloaded {} bytes to {}.",
+        downloaded,
+        path.display()
+    ));
     Ok(path)
 }
 
+fn install_asset_with_progress<F>(
+    path: &Path,
+    app: &TrackedApp,
+    on_progress: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(UpdateProgress),
+{
+    if cancellation_requested() {
+        return Err("Update cancelled.".to_string());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_archive =
+        file_name.ends_with(".zip") || matches!(extension.as_str(), "tar" | "gz" | "tgz" | "xz");
+    if !is_archive {
+        on_progress(UpdateProgress::Installing);
+    }
+    log_event(&format!("Installing asset {}.", path.display()));
+
+    if file_name.ends_with(".zip") {
+        return install_archive(path, app, on_progress);
+    }
+    match extension.as_str() {
+        "pkg" => install_pkg(path),
+        "dmg" => install_dmg(path),
+        "msi" => install_msi(path),
+        "appimage" => install_binary_as(path, &format!("{}.AppImage", app.name))
+            .map(|target| format!("Installed executable at {}.", target.display())),
+        "deb" => install_deb(path),
+        "rpm" => install_rpm(path),
+        "exe" => install_exe(path),
+        "tar" | "gz" | "tgz" | "xz" => install_archive(path, app, on_progress),
+        _ => Err(format!("Unsupported installer asset: {file_name}")),
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn open_path(path: &Path) -> Result<(), String> {
-    let path = path.to_string_lossy().to_string();
-    run_command("open", &[&path], false).map(|_| ())
+fn install_dmg(path: &Path) -> Result<String, String> {
+    let path_string = path.to_string_lossy().to_string();
+    let output = run_command(
+        "hdiutil",
+        &["attach", "-nobrowse", "-readonly", &path_string],
+        false,
+    )?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mount = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("/Volumes/"))
+        .map(str::to_string)
+        .ok_or_else(|| "Could not determine the DMG mount point.".to_string())?;
+    let result = (|| -> Result<String, String> {
+        let bundle = find_app_bundle(Path::new(&mount))?;
+        let target = install_app_bundle(&bundle)?;
+        Ok(format!("Installed application at {}.", target.display()))
+    })();
+    let _ = run_command("hdiutil", &["detach", &mount, "-quiet"], false);
+    result
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_dmg(_path: &Path) -> Result<String, String> {
+    Err("DMG installation is only supported on macOS.".to_string())
+}
+
+fn run_privileged(program: &str, arguments: &[&str]) -> Result<Output, String> {
+    let mut privileged_arguments = Vec::with_capacity(arguments.len() + 1);
+    privileged_arguments.push(program);
+    privileged_arguments.extend_from_slice(arguments);
+    log_event("Requesting administrator privileges...");
+    if let Some(password) = active_password() {
+        let mut sudo_arguments = vec!["-S"];
+        sudo_arguments.extend(privileged_arguments);
+        run_command_with_input("sudo", &sudo_arguments, false, Some(password))
+    } else {
+        run_command("sudo", &privileged_arguments, false)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_pkg(path: &Path) -> Result<String, String> {
+    let path_string = path.to_string_lossy().to_string();
+    run_privileged("installer", &["-pkg", &path_string, "-target", "/"])?;
+    Ok(format!("Installed package {path_string}."))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_pkg(_path: &Path) -> Result<String, String> {
+    Err("PKG installation is only supported on macOS.".to_string())
 }
 
 #[cfg(target_os = "windows")]
-fn open_path(path: &Path) -> Result<(), String> {
-    let path = path.to_string_lossy().to_string();
-    run_command("cmd", &["/c", "start", "", &path], false).map(|_| ())
+fn install_msi(path: &Path) -> Result<String, String> {
+    let path_string = path.to_string_lossy().to_string();
+    run_command("msiexec", &["/i", &path_string, "/qn"], false)?;
+    Ok(format!("Installed package {path_string}."))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn install_msi(_path: &Path) -> Result<String, String> {
+    Err("MSI installation is only supported on Windows.".to_string())
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn open_path(path: &Path) -> Result<(), String> {
-    let path = path.to_string_lossy().to_string();
-    run_command("xdg-open", &[&path], false).map(|_| ())
+fn install_deb(path: &Path) -> Result<String, String> {
+    let path_string = path.to_string_lossy().to_string();
+    run_privileged("dpkg", &["-i", &path_string])?;
+    Ok(format!("Installed package {path_string}."))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
-fn open_path(_path: &Path) -> Result<(), String> {
-    Err("Opening downloaded files is not supported on this platform.".to_string())
+#[cfg(any(target_os = "macos", windows))]
+fn install_deb(_path: &Path) -> Result<String, String> {
+    Err("DEB installation is only supported on Linux.".to_string())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn install_rpm(path: &Path) -> Result<String, String> {
+    let path_string = path.to_string_lossy().to_string();
+    run_privileged("rpm", &["-Uvh", &path_string])?;
+    Ok(format!("Installed package {path_string}."))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn install_rpm(_path: &Path) -> Result<String, String> {
+    Err("RPM installation is only supported on Linux.".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn install_exe(path: &Path) -> Result<String, String> {
+    let path_string = path.to_string_lossy().to_string();
+    run_command(&path_string, &["/S"], false)?;
+    Ok(format!("Ran installer {path_string}."))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn install_exe(_path: &Path) -> Result<String, String> {
+    Err("EXE installation is only supported on Windows.".to_string())
+}
+
+fn install_archive<F>(path: &Path, app: &TrackedApp, on_progress: &mut F) -> Result<String, String>
+where
+    F: FnMut(UpdateProgress),
+{
+    let directory = extraction_dir()?;
+    on_progress(UpdateProgress::Extracting);
+    log_event(&format!(
+        "Extracting {} to {}.",
+        path.display(),
+        directory.display()
+    ));
+    extract_archive(path, &directory)?;
+    if cancellation_requested() {
+        return Err("Update cancelled.".to_string());
+    }
+    on_progress(UpdateProgress::Installing);
+    if let Ok(bundle) = find_app_bundle(&directory) {
+        let target = install_app_bundle(&bundle)?;
+        return Ok(format!("Installed application at {}.", target.display()));
+    }
+    let binary = find_binary(&directory, app)?;
+    let target = install_binary(&binary, app)?;
+    Ok(format!("Installed executable at {}.", target.display()))
+}
+
+fn extraction_dir() -> Result<PathBuf, String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let directory = catalog::download_dir()
+        .join("extract")
+        .join(format!("{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("Could not create {}: {error}", directory.display()))?;
+    Ok(directory)
+}
+
+fn extract_archive(path: &Path, directory: &Path) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let path_string = path.to_string_lossy().to_string();
+    let directory_string = directory.to_string_lossy().to_string();
+    log_event(&format!(
+        "Extracting {} to {}.",
+        path.display(),
+        directory.display()
+    ));
+    if file_name.ends_with(".zip") {
+        #[cfg(target_os = "windows")]
+        {
+            let script = format!(
+                "Expand-Archive -LiteralPath '{path_string}' -DestinationPath '{directory_string}' -Force"
+            );
+            run_command("powershell", &["-NoProfile", "-Command", &script], false)?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            run_command(
+                "unzip",
+                &["-q", &path_string, "-d", &directory_string],
+                false,
+            )?;
+        }
+    } else if file_name.ends_with(".tar.xz") {
+        run_command(
+            "tar",
+            &["-xJf", &path_string, "-C", &directory_string],
+            false,
+        )?;
+    } else if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
+        run_command(
+            "tar",
+            &["-xzf", &path_string, "-C", &directory_string],
+            false,
+        )?;
+    } else {
+        run_command(
+            "tar",
+            &["-xf", &path_string, "-C", &directory_string],
+            false,
+        )?;
+    }
+    log_event("Extraction completed.");
+    Ok(())
+}
+
+fn find_app_bundle(root: &Path) -> Result<PathBuf, String> {
+    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if !entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            continue;
+        }
+        if path.extension().and_then(|extension| extension.to_str()) == Some("app") {
+            return Ok(path);
+        }
+        if let Ok(bundle) = find_app_bundle(&path) {
+            return Ok(bundle);
+        }
+    }
+    Err("No application bundle found in archive.".to_string())
+}
+
+fn find_binary(root: &Path, app: &TrackedApp) -> Result<PathBuf, String> {
+    let mut files = Vec::new();
+    collect_files(root, &mut files)?;
+    let expected = app.executable.as_deref().unwrap_or(&app.name);
+    files
+        .iter()
+        .find(|path| path.file_name().and_then(|name| name.to_str()) == Some(expected))
+        .or_else(|| {
+            files.iter().find(|path| {
+                path.file_name().and_then(|name| name.to_str()) == Some(app.name.as_str())
+            })
+        })
+        .or_else(|| files.iter().find(|path| is_executable_file(path)))
+        .cloned()
+        .ok_or_else(|| "No executable found in archive.".to_string())
+}
+
+fn collect_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_dir() {
+            collect_files(&path, files)?;
+        } else if file_type.is_file() {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.extension().and_then(|extension| extension.to_str()) == Some("exe")
+    }
+}
+
+fn install_app_bundle(bundle: &Path) -> Result<PathBuf, String> {
+    let file_name = bundle
+        .file_name()
+        .ok_or_else(|| "Application bundle has no name.".to_string())?;
+    let home_target = home_dir().join("Applications").join(file_name);
+    #[cfg(target_os = "macos")]
+    let targets = vec![PathBuf::from("/Applications").join(file_name), home_target];
+    #[cfg(not(target_os = "macos"))]
+    let targets = vec![home_target];
+
+    let mut last_error = None;
+    for target in targets {
+        match replace_directory(bundle, &target) {
+            Ok(()) => return Ok(target),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "Could not install application bundle.".to_string()))
+}
+
+fn replace_directory(source: &Path, target: &Path) -> Result<(), String> {
+    if target.exists() {
+        fs::remove_dir_all(target)
+            .map_err(|error| format!("Could not replace {}: {error}", target.display()))?;
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    }
+    copy_directory(source, target)
+}
+
+fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::create_dir_all(destination)
+        .map_err(|error| format!("Could not create {}: {error}", destination.display()))?;
+    for entry in fs::read_dir(source).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_dir() {
+            copy_directory(&source_path, &destination_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&source_path, &destination_path).map_err(|error| error.to_string())?;
+        } else if file_type.is_symlink() {
+            let linked = source_path
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            if linked.is_dir() {
+                copy_directory(&linked, &destination_path)?;
+            } else {
+                fs::copy(&linked, &destination_path).map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn install_binary_as(path: &Path, file_name: &str) -> Result<PathBuf, String> {
+    let target = user_bin_dir().join(file_name);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    }
+    fs::copy(path, &target)
+        .map_err(|error| format!("Could not install {}: {error}", target.display()))?;
+    make_executable(&target)?;
+    Ok(target)
+}
+
+fn install_binary(path: &Path, app: &TrackedApp) -> Result<PathBuf, String> {
+    let file_name = app.executable.as_deref().unwrap_or(&app.name);
+    install_binary_as(path, file_name)
+}
+
+fn make_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(path)
+            .map_err(|error| error.to_string())?
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn user_bin_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Programs")
+        .join("obtineo")
+        .join("bin")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn user_bin_dir() -> PathBuf {
+    home_dir().join(".local").join("bin")
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[cfg(test)]
@@ -187,5 +1040,40 @@ mod tests {
             parse_version_output("myapp -v 1.2.3"),
             Some("1.2.3".to_string())
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn normalizes_installed_app_names() {
+        assert_eq!(normalize_app_name(" Joplin "), "joplin");
+        assert_eq!(normalize_app_name("Joplin.app"), "joplinapp");
+    }
+
+    #[test]
+    fn cancelled_download_returns_an_error() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        set_active_cancel(cancel);
+        let result = download_with_progress("https://example.com/app.zip", "app.zip", |_, _| {});
+        clear_active_cancel();
+        assert!(result.is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_version_from_installed_app_plist() {
+        let directory =
+            std::env::temp_dir().join(format!("obtineo-plist-test-{}", std::process::id()));
+        let bundle = directory.join("Joplin.app");
+        fs::create_dir_all(bundle.join("Contents")).unwrap();
+        fs::write(
+            bundle.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleShortVersionString</key><string>3.4.5</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        assert_eq!(read_app_version(&bundle).as_deref(), Some("3.4.5"));
+        fs::remove_dir_all(directory).ok();
     }
 }
