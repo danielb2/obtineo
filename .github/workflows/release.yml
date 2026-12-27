@@ -1,0 +1,131 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, for example v0.2.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-aarch64
+            os: macos-15
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - name: linux-x86_64-musl
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            alpine: true
+          - name: linux-aarch64-musl
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            alpine: true
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build Alpine musl binary
+        if: ${{ matrix.alpine }}
+        run: |
+          set -euo pipefail
+          image="messense/rust-musl-builder:${{ matrix.target }}"
+          docker run --rm -v "$PWD:/work" -w /work "$image" \
+            cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Build native binary
+        if: ${{ !matrix.alpine }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          archive="obtineo-${tag}-${{ matrix.name }}.tar.gz"
+          raw="obtineo-${tag}-${{ matrix.name }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/obtineo" dist/obtineo
+          cp README.md dist/README.md
+          tar -C dist -czf "$archive" obtineo README.md
+          shasum -a 256 "$archive" > "$archive.sha256"
+          cp dist/obtineo "dist/$raw"
+          shasum -a 256 "dist/$raw" > "dist/$raw.sha256"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            obtineo-*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          notes=""
+          if [ -f CHANGELOG.md ]; then
+            notes="$(mktemp)"
+            awk -v ver="$version" '
+              index($0, "## " ver " ") == 1 {found = 1; next}
+              found && index($0, "## ") == 1 {exit}
+              found {print}
+            ' CHANGELOG.md | awk 'NF {nonblank = 1} nonblank {print}' > "$notes"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          elif [ -n "$notes" ] && [ -s "$notes" ]; then
+            gh release create "$tag" dist/* --verify-tag --title "$tag" --notes-file "$notes"
+          else
+            gh release create "$tag" dist/* --verify-tag --title "$tag" --generate-notes
+          fi

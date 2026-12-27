@@ -96,6 +96,15 @@ Logs:      ~/.local/share/obtineo/logs/<app>/install.log
 are also useful for testing. Existing `catalog.json` files are migrated to
 `config.toml` automatically.
 
+## CI and releases
+
+GitHub Actions builds Obtineo for macOS, Linux, and musl/Alpine targets. Pushing a
+`v*` tag builds the release binaries and publishes them with SHA-256 checksums
+and curated notes from `CHANGELOG.md`.
+
+Use the OpenCode `/release` command to bump the version, update the changelog,
+commit, create an annotated tag, and push both to `origin`.
+
 ## Development
 
 ```sh
