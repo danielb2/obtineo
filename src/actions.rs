@@ -157,7 +157,7 @@ fn homebrew_latest_version(metadata: &Value) -> Option<String> {
 fn detect_package_latest(manager: PackageManager, name: &str) -> Option<String> {
     for (program, args) in package_latest_commands(manager, name) {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let Ok(output) = run_command(program, &args, true) else {
+        let Ok(output) = run_command_quiet(program, &args, true) else {
             continue;
         };
         if !output.status.success() {
@@ -247,7 +247,7 @@ fn detect_package_installation(app: &TrackedApp) -> Option<PackageInstallation> 
         for manager in managers.iter().copied() {
             for (program, args) in package_detect_commands(manager, &name) {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                let Ok(output) = run_command(program, &args, false) else {
+                let Ok(output) = run_command_quiet(program, &args, false) else {
                     continue;
                 };
                 if !output.status.success() {
@@ -382,28 +382,100 @@ fn package_update_command(
     }
 }
 
+fn package_uninstall_command(
+    manager: PackageManager,
+    name: &str,
+    version: Option<&str>,
+) -> Option<(&'static str, Vec<String>, bool)> {
+    match manager {
+        PackageManager::Homebrew => Some(("brew", package_args(&["uninstall"], name, &[]), false)),
+        PackageManager::Apt => Some(("apt-get", package_args(&["remove", "-y"], name, &[]), true)),
+        PackageManager::Apk => Some(("apk", package_args(&["del"], name, &[]), true)),
+        PackageManager::Mise => Some(("mise", package_args(&["uninstall"], name, &[]), false)),
+        PackageManager::Asdf => Some((
+            "asdf",
+            package_args(&["uninstall"], name, &[version.unwrap_or("latest")]),
+            false,
+        )),
+        PackageManager::Pacman => Some((
+            "pacman",
+            package_args(&["-R", "--noconfirm"], name, &[]),
+            true,
+        )),
+        PackageManager::Dnf => Some(("dnf", package_args(&["remove", "-y"], name, &[]), true)),
+        PackageManager::Nix => Some(("nix-env", package_args(&["-e"], name, &[]), false)),
+        PackageManager::Winget => Some((
+            "winget",
+            package_args(&["uninstall", "--id"], name, &["--exact", "--silent"]),
+            false,
+        )),
+        PackageManager::Choco => {
+            Some(("choco", package_args(&["uninstall"], name, &["-y"]), false))
+        }
+    }
+}
+
 fn update_with_package_manager<F>(
     installation: &PackageInstallation,
     on_progress: &mut F,
 ) -> Result<String, String>
 where
-    F: FnMut(UpdateProgress),
+    F: FnMut(Progress),
 {
     let (program, args, privileged) =
         package_update_command(installation.manager, &installation.name);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    on_progress(UpdateProgress::Installing);
+    on_progress(Progress::Installing);
     if privileged {
         run_privileged(program, &args)?;
     } else {
         run_command(program, &args, true)?;
     }
-    on_progress(UpdateProgress::Verifying);
+    on_progress(Progress::Verifying);
     if installation.manager == PackageManager::Mise {
         verify_mise_update(installation)?;
     }
     Ok(format!(
         "Updated {} with {}.",
+        installation.name,
+        installation.manager.label()
+    ))
+}
+
+fn uninstall_with_package_manager<F>(
+    installation: &PackageInstallation,
+    on_progress: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(Progress),
+{
+    let (program, args, privileged) = package_uninstall_command(
+        installation.manager,
+        &installation.name,
+        installation.version.as_deref(),
+    )
+    .ok_or_else(|| {
+        format!(
+            "{} does not support uninstalling {}.",
+            installation.manager.label(),
+            installation.name
+        )
+    })?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    on_progress(Progress::Uninstalling);
+    log_event(&format!(
+        "Uninstalling {} with {}...",
+        installation.name,
+        installation.manager.label()
+    ));
+    if privileged {
+        run_privileged(program, &args)?;
+    } else {
+        run_command(program, &args, true)?;
+    }
+    on_progress(Progress::Verifying);
+    Ok(format!(
+        "Uninstalled {} with {}.",
         installation.name,
         installation.manager.label()
     ))
@@ -434,7 +506,7 @@ pub fn detect_installed_version(app: &mut TrackedApp) -> Result<Option<String>, 
         } else {
             app.version_flag.as_str()
         };
-        match run_command(executable, &[version_flag], false) {
+        match run_command_quiet(executable, &[version_flag], false) {
             Ok(output) => {
                 if let Some(version) =
                     parse_version_output(&String::from_utf8_lossy(&output.stdout))
@@ -515,7 +587,6 @@ fn macos_app_directories() -> Vec<PathBuf> {
     directories
 }
 
-#[cfg(target_os = "macos")]
 fn app_bundle_names(app: &TrackedApp) -> Vec<String> {
     let mut names = Vec::new();
     for value in [
@@ -531,7 +602,6 @@ fn app_bundle_names(app: &TrackedApp) -> Vec<String> {
     names
 }
 
-#[cfg(target_os = "macos")]
 fn capitalize(value: &str) -> String {
     let mut characters = value.chars();
     match characters.next() {
@@ -626,15 +696,16 @@ fn clean_version(token: &str) -> Option<String> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum UpdateProgress {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
     Downloading { downloaded: u64, total: Option<u64> },
     Extracting,
     Installing,
+    Uninstalling,
     Verifying,
 }
 
-impl UpdateProgress {
+impl Progress {
     pub fn ratio(&self) -> f64 {
         match self {
             Self::Downloading { downloaded, total } => match total {
@@ -644,7 +715,7 @@ impl UpdateProgress {
                 _ => 0.2,
             },
             Self::Extracting => 0.5,
-            Self::Installing => 0.75,
+            Self::Installing | Self::Uninstalling => 0.75,
             Self::Verifying => 0.9,
         }
     }
@@ -661,7 +732,8 @@ impl UpdateProgress {
             },
             Self::Extracting => "Extracting archive".to_string(),
             Self::Installing => "Installing application".to_string(),
-            Self::Verifying => "Verifying update".to_string(),
+            Self::Uninstalling => "Uninstalling application".to_string(),
+            Self::Verifying => "Verifying operation".to_string(),
         }
     }
 }
@@ -683,7 +755,7 @@ pub fn perform_update_cancellable<F>(
     on_progress: F,
 ) -> Result<String, String>
 where
-    F: FnMut(UpdateProgress),
+    F: FnMut(Progress),
 {
     set_active_cancel(cancel);
     set_active_password(password);
@@ -698,20 +770,156 @@ pub fn perform_update_with_progress<F>(
     mut on_progress: F,
 ) -> Result<String, String>
 where
-    F: FnMut(UpdateProgress),
+    F: FnMut(Progress),
 {
     set_active_app_log(&app.name);
-    log_event(&format!("Update started for {}.", app.name));
+    log_event(&format!("Install started for {}.", app.name));
     let result = perform_update_inner_with_progress(app, &mut on_progress);
     match &result {
-        Ok(message) => log_event(message),
-        Err(error) => log_event(&format!("Update failed for {}: {error}", app.name)),
+        Ok(message) => log_event(&format!("Install completed for {}: {message}", app.name)),
+        Err(error) => log_event(&format!("Install failed for {}: {error}", app.name)),
     }
     clear_active_app_log();
     result
 }
 
-pub fn update_requires_root(app: &TrackedApp) -> bool {
+pub fn perform_uninstall_cancellable<F>(
+    app: &TrackedApp,
+    cancel: Arc<AtomicBool>,
+    password: Option<String>,
+    on_progress: F,
+) -> Result<String, String>
+where
+    F: FnMut(Progress),
+{
+    set_active_cancel(cancel);
+    set_active_password(password);
+    let result = perform_uninstall_with_progress(app, on_progress);
+    clear_active_password();
+    clear_active_cancel();
+    result
+}
+
+pub fn perform_uninstall_with_progress<F>(
+    app: &TrackedApp,
+    mut on_progress: F,
+) -> Result<String, String>
+where
+    F: FnMut(Progress),
+{
+    set_active_app_log(&app.name);
+    log_event(&format!("Uninstall started for {}.", app.name));
+    let result = perform_uninstall_inner_with_progress(app, &mut on_progress);
+    match &result {
+        Ok(message) => log_event(&format!("Uninstall completed for {}: {message}", app.name)),
+        Err(error) => log_event(&format!("Uninstall failed for {}: {error}", app.name)),
+    }
+    clear_active_app_log();
+    result
+}
+
+fn perform_uninstall_inner_with_progress<F>(
+    app: &TrackedApp,
+    on_progress: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(Progress),
+{
+    if let Some(installation) = detect_package_installation(app) {
+        return uninstall_with_package_manager(&installation, on_progress);
+    }
+    uninstall_installed_asset(app, on_progress)
+}
+
+fn uninstall_installed_asset<F>(app: &TrackedApp, on_progress: &mut F) -> Result<String, String>
+where
+    F: FnMut(Progress),
+{
+    on_progress(Progress::Uninstalling);
+    let mut candidates = Vec::new();
+    let mut names = app_bundle_names(app);
+    names.push(app.name.clone());
+    if let Some(executable) = app.executable.as_deref() {
+        names.push(executable.to_string());
+    }
+    if let Some(asset) = app.asset_name.as_deref() {
+        if let Some(stem) = Path::new(asset).file_stem().and_then(|stem| stem.to_str()) {
+            names.push(stem.to_string());
+        }
+    }
+
+    for name in &names {
+        if !is_safe_component(name) {
+            continue;
+        }
+        let capitalized = capitalize(name);
+        let bundle_names = if capitalized == *name {
+            vec![name.clone()]
+        } else {
+            vec![name.clone(), capitalized]
+        };
+        for bundle_name in bundle_names {
+            candidates.push(
+                home_dir()
+                    .join("Applications")
+                    .join(format!("{bundle_name}.app")),
+            );
+            #[cfg(target_os = "macos")]
+            candidates.push(PathBuf::from("/Applications").join(format!("{bundle_name}.app")));
+        }
+        for file_name in [name.clone(), format!("{name}.AppImage")] {
+            candidates.push(user_bin_dir().join(file_name));
+        }
+    }
+
+    let mut removed = Vec::new();
+    let mut last_error = None;
+    for path in candidates {
+        if !path.exists() {
+            continue;
+        }
+        log_event(&format!("Removing {}.", path.display()));
+        let result = if path.is_dir() {
+            if path.starts_with("/Applications") || path.starts_with("/System/Applications") {
+                let path_string = path.to_string_lossy().to_string();
+                run_privileged("rm", &["-rf", &path_string]).map(|_| ())
+            } else {
+                fs::remove_dir_all(&path).map_err(|error| error.to_string())
+            }
+        } else {
+            fs::remove_file(&path).map_err(|error| error.to_string())
+        };
+        match result {
+            Ok(()) => removed.push(path.display().to_string()),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    on_progress(Progress::Verifying);
+    if removed.is_empty() {
+        return Err(match last_error {
+            Some(error) => format!("Could not remove installed files: {error}"),
+            None => format!(
+                "No installed files found for {}. Press x to stop tracking it.",
+                app.name
+            ),
+        });
+    }
+    Ok(format!(
+        "Removed installed files for {}: {}",
+        app.name,
+        removed.join(", ")
+    ))
+}
+
+fn is_safe_component(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains('/')
+        && !value.contains('\\')
+}
+
+fn operation_requires_root(app: &TrackedApp) -> bool {
     if let Some(method) = app.installation_method.as_deref() {
         if matches!(method, "apt" | "apk" | "pacman" | "dnf") {
             return true;
@@ -733,12 +941,20 @@ pub fn update_requires_root(app: &TrackedApp) -> bool {
     })
 }
 
+pub fn update_requires_root(app: &TrackedApp) -> bool {
+    operation_requires_root(app)
+}
+
+pub fn uninstall_requires_root(app: &TrackedApp) -> bool {
+    operation_requires_root(app)
+}
+
 fn perform_update_inner_with_progress<F>(
     app: &TrackedApp,
     on_progress: &mut F,
 ) -> Result<String, String>
 where
-    F: FnMut(UpdateProgress),
+    F: FnMut(Progress),
 {
     if let Some(installation) = detect_package_installation(app) {
         return update_with_package_manager(&installation, on_progress);
@@ -750,10 +966,10 @@ where
         .ok_or_else(|| "Check this application for updates first.".to_string())?;
     let name = app.asset_name.as_deref().unwrap_or("release-asset");
     let path = download_with_progress(url, name, |downloaded, total| {
-        on_progress(UpdateProgress::Downloading { downloaded, total });
+        on_progress(Progress::Downloading { downloaded, total });
     })?;
     let message = install_asset_with_progress(&path, app, on_progress)?;
-    on_progress(UpdateProgress::Verifying);
+    on_progress(Progress::Verifying);
     Ok(format!("Installed {}. {message}", app.name))
 }
 
@@ -815,14 +1031,21 @@ fn clear_active_app_log() {
     });
 }
 
+/// Writes an event to the top-level Obtineo log and, when an install or uninstall
+/// is active on this thread, to that application's log as well.
 fn log_event(message: &str) {
-    let path = ACTIVE_APP_LOG.with(|active| {
-        active
-            .borrow()
-            .as_deref()
-            .map(catalog::log_path_for_app)
-            .unwrap_or_else(catalog::log_path)
-    });
+    append_log(&catalog::log_path(), message);
+    if let Some(app_name) = ACTIVE_APP_LOG.with(|active| active.borrow().clone()) {
+        append_log(&catalog::log_path_for_app(&app_name), message);
+    }
+}
+
+/// Writes an event to the top-level Obtineo log only.
+pub fn log_top_level(message: &str) {
+    append_log(&catalog::log_path(), message);
+}
+
+fn append_log(path: &Path, message: &str) {
     let Some(parent) = path.parent() else {
         return;
     };
@@ -832,15 +1055,20 @@ fn log_event(message: &str) {
     let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) else {
         return;
     };
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_secs())
-        .unwrap_or(0);
+    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
     let _ = writeln!(file, "[{timestamp}] {message}");
 }
 
 fn run_command(program: &str, arguments: &[&str], no_auto_update: bool) -> Result<Output, String> {
-    run_command_with_input(program, arguments, no_auto_update, None)
+    run_command_with_input(program, arguments, no_auto_update, None, true)
+}
+
+fn run_command_quiet(
+    program: &str,
+    arguments: &[&str],
+    no_auto_update: bool,
+) -> Result<Output, String> {
+    run_command_with_input(program, arguments, no_auto_update, None, false)
 }
 
 fn run_command_with_input(
@@ -848,8 +1076,11 @@ fn run_command_with_input(
     arguments: &[&str],
     no_auto_update: bool,
     input: Option<String>,
+    log_commands: bool,
 ) -> Result<Output, String> {
-    log_event(&format!("Running {program} {}", arguments.join(" ")));
+    if log_commands {
+        log_event(&format!("Running {program} {}", arguments.join(" ")));
+    }
     let mut command = Command::new(program);
     command.args(arguments);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -899,8 +1130,8 @@ fn run_command_with_input(
             let _ = child.wait();
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
-            log_event("Update cancelled.");
-            return Err("Update cancelled.".to_string());
+            log_event("Operation cancelled.");
+            return Err("Operation cancelled.".to_string());
         }
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -1017,7 +1248,7 @@ fn install_asset_with_progress<F>(
     on_progress: &mut F,
 ) -> Result<String, String>
 where
-    F: FnMut(UpdateProgress),
+    F: FnMut(Progress),
 {
     if cancellation_requested() {
         return Err("Update cancelled.".to_string());
@@ -1035,7 +1266,7 @@ where
     let is_archive =
         file_name.ends_with(".zip") || matches!(extension.as_str(), "tar" | "gz" | "tgz" | "xz");
     if !is_archive {
-        on_progress(UpdateProgress::Installing);
+        on_progress(Progress::Installing);
     }
     log_event(&format!("Installing asset {}.", path.display()));
 
@@ -1093,7 +1324,7 @@ fn run_privileged(program: &str, arguments: &[&str]) -> Result<Output, String> {
     if let Some(password) = active_password() {
         let mut sudo_arguments = vec!["-S"];
         sudo_arguments.extend(privileged_arguments);
-        run_command_with_input("sudo", &sudo_arguments, false, Some(password))
+        run_command_with_input("sudo", &sudo_arguments, false, Some(password), true)
     } else {
         run_command("sudo", &privileged_arguments, false)
     }
@@ -1161,10 +1392,10 @@ fn install_exe(_path: &Path) -> Result<String, String> {
 
 fn install_archive<F>(path: &Path, app: &TrackedApp, on_progress: &mut F) -> Result<String, String>
 where
-    F: FnMut(UpdateProgress),
+    F: FnMut(Progress),
 {
     let directory = extraction_dir()?;
-    on_progress(UpdateProgress::Extracting);
+    on_progress(Progress::Extracting);
     log_event(&format!(
         "Extracting {} to {}.",
         path.display(),
@@ -1174,7 +1405,7 @@ where
     if cancellation_requested() {
         return Err("Update cancelled.".to_string());
     }
-    on_progress(UpdateProgress::Installing);
+    on_progress(Progress::Installing);
     if let Ok(bundle) = find_app_bundle(&directory) {
         let target = install_app_bundle(&bundle)?;
         return Ok(format!("Installed application at {}.", target.display()));
@@ -1429,6 +1660,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn log_entries_use_local_timestamps() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "obtineo-local-log-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("obtineo.log");
+
+        append_log(&path, "test event");
+
+        let content = fs::read_to_string(&path).unwrap();
+        let timestamp = content
+            .strip_prefix('[')
+            .and_then(|line| line.split_once(']'))
+            .map(|(timestamp, _)| timestamp)
+            .unwrap();
+        let parsed = chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S")
+            .expect("log timestamp should be a local date and time");
+        let now = chrono::Local::now().naive_local();
+        assert!((now - parsed).num_seconds().abs() <= 5);
+        assert!(content.ends_with("] test event\n"));
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
     fn parses_common_cli_version_output() {
         assert_eq!(
             parse_version_output("fish, version 3.7.0"),
@@ -1546,6 +1806,89 @@ mod tests {
             &["upgrade", "fish", "-y"],
             false,
         );
+    }
+
+    #[test]
+    fn package_managers_use_native_uninstall_commands() {
+        let expected: &[(PackageManager, &str, &[&str], bool)] = &[
+            (
+                PackageManager::Homebrew,
+                "brew",
+                &["uninstall", "fish"],
+                false,
+            ),
+            (
+                PackageManager::Apt,
+                "apt-get",
+                &["remove", "-y", "fish"],
+                true,
+            ),
+            (PackageManager::Apk, "apk", &["del", "fish"], true),
+            (PackageManager::Mise, "mise", &["uninstall", "fish"], false),
+            (
+                PackageManager::Asdf,
+                "asdf",
+                &["uninstall", "fish", "3.7.0"],
+                false,
+            ),
+            (
+                PackageManager::Pacman,
+                "pacman",
+                &["-R", "--noconfirm", "fish"],
+                true,
+            ),
+            (PackageManager::Dnf, "dnf", &["remove", "-y", "fish"], true),
+            (PackageManager::Nix, "nix-env", &["-e", "fish"], false),
+            (
+                PackageManager::Winget,
+                "winget",
+                &["uninstall", "--id", "fish", "--exact", "--silent"],
+                false,
+            ),
+            (
+                PackageManager::Choco,
+                "choco",
+                &["uninstall", "fish", "-y"],
+                false,
+            ),
+        ];
+        for (manager, program, args, privileged) in expected {
+            let (actual_program, actual_args, actual_privileged) =
+                package_uninstall_command(*manager, "fish", Some("3.7.0")).unwrap();
+            assert_eq!(actual_program, *program);
+            assert_eq!(
+                actual_args,
+                args.iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(actual_privileged, *privileged);
+        }
+    }
+
+    #[test]
+    fn uninstall_uses_detected_package_manager_root_requirement() {
+        let mut app = TrackedApp::new(
+            "repo".to_string(),
+            "https://github.com/owner/repo".to_string(),
+            None,
+        );
+        for method in ["apt", "apk", "pacman", "dnf"] {
+            app.installation_method = Some(method.to_string());
+            assert!(
+                uninstall_requires_root(&app),
+                "{method} should require root"
+            );
+        }
+        for method in ["Homebrew", "mise", "asdf", "GitHub release asset"] {
+            app.installation_method = Some(method.to_string());
+            assert!(
+                !uninstall_requires_root(&app),
+                "{method} should not require root"
+            );
+        }
+        app.asset_name = Some("repo.pkg".to_string());
+        assert!(uninstall_requires_root(&app));
     }
 
     #[test]

@@ -227,10 +227,12 @@ pub fn download_dir() -> PathBuf {
     data_dir().join("downloads")
 }
 
+/// Top-level application log: checks, installs, uninstalls, and other Obtineo activity.
 pub fn log_path() -> PathBuf {
     data_dir().join("logs").join("obtineo.log")
 }
 
+/// Per-app install and uninstall log for a tracked application.
 pub fn log_path_for_app(app_name: &str) -> PathBuf {
     let safe_name: String = app_name
         .chars()
@@ -248,6 +250,24 @@ pub fn log_path_for_app(app_name: &str) -> PathBuf {
         safe_name
     };
     data_dir().join("logs").join(directory).join("install.log")
+}
+
+/// Reads the last `limit` lines of a log file, oldest first.
+pub fn recent_log_lines(path: &Path, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .rev()
+        .take(limit)
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
 }
 
 fn load_from_paths(
@@ -512,6 +532,21 @@ mod tests {
         assert_ne!(fish, joplin);
         assert!(fish.ends_with("install.log"));
         assert!(joplin.ends_with("install.log"));
+    }
+
+    #[test]
+    fn recent_log_lines_returns_the_last_lines_in_order() {
+        let directory = scratch_dir("recent-log-lines");
+        let path = directory.join("activity.log");
+        assert!(recent_log_lines(&path, 3).is_empty());
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+        assert_eq!(
+            recent_log_lines(&path, 3),
+            ["two".to_string(), "three".to_string(), "four".to_string()]
+        );
+        assert_eq!(recent_log_lines(&path, 0), Vec::<String>::new());
+        fs::remove_dir_all(directory).ok();
     }
 
     #[test]

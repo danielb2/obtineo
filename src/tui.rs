@@ -64,11 +64,14 @@ fn run_loop(
         if app.should_quit {
             return Ok(());
         }
-        if let Mode::Updating(index) = app.mode.clone() {
-            if app.update_receiver.is_none() {
-                app.start_update(index);
+        if let Mode::Working(index, operation) = app.mode.clone() {
+            if app.operation_receiver.is_none() {
+                match operation {
+                    PendingOperation::Update => app.start_update(index),
+                    PendingOperation::Uninstall => app.start_uninstall(index),
+                }
             }
-            app.poll_update(index);
+            app.poll_operation(index, operation);
         }
         app.poll_check();
         if event::poll(Duration::from_millis(50)).map_err(|error| error.to_string())? {
@@ -91,15 +94,23 @@ enum Mode {
     Settings,
     EditApp(usize),
     ConfirmUpdate(usize),
+    ConfirmUninstall(usize),
     ConfirmDelete(usize),
     ConfirmDisable(usize),
-    RootPassword(usize),
-    Updating(usize),
+    RootPassword(usize, PendingOperation),
+    Working(usize, PendingOperation),
     LogView,
+    Help,
 }
 
-enum UpdateMessage {
-    Progress(actions::UpdateProgress),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingOperation {
+    Update,
+    Uninstall,
+}
+
+enum OperationMessage {
+    Progress(actions::Progress),
     Finished(Result<String, String>),
 }
 
@@ -125,6 +136,7 @@ enum EditField {
 enum DetailsTab {
     Overview,
     ReleaseNotes,
+    Logs,
 }
 
 struct TuiApp {
@@ -141,10 +153,10 @@ struct TuiApp {
     log_scroll: u16,
     status: Option<String>,
     should_quit: bool,
-    update_receiver: Option<mpsc::Receiver<UpdateMessage>>,
-    update_cancel: Arc<AtomicBool>,
-    update_progress: Option<actions::UpdateProgress>,
-    update_password: Option<String>,
+    operation_receiver: Option<mpsc::Receiver<OperationMessage>>,
+    operation_cancel: Arc<AtomicBool>,
+    operation_progress: Option<actions::Progress>,
+    operation_password: Option<String>,
     check_receiver: Option<mpsc::Receiver<CheckMessage>>,
 }
 
@@ -164,11 +176,11 @@ impl TuiApp {
             log_scroll: 0,
             status: None,
             should_quit: false,
-            update_receiver: None,
-            update_cancel: Arc::new(AtomicBool::new(false)),
-            update_progress: None,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
             check_receiver: None,
-            update_password: None,
+            operation_password: None,
         };
         let indices: Vec<usize> = app
             .catalog
@@ -188,11 +200,15 @@ impl TuiApp {
             Mode::Add | Mode::EditApp(_) => self.handle_input_key(key),
             Mode::Settings => self.handle_settings_key(key),
             Mode::ConfirmUpdate(index) => self.handle_update_confirmation_key(key, index),
+            Mode::ConfirmUninstall(index) => self.handle_uninstall_confirmation_key(key, index),
             Mode::ConfirmDelete(index) => self.handle_delete_confirmation_key(key, index),
             Mode::ConfirmDisable(index) => self.handle_disable_confirmation_key(key, index),
-            Mode::RootPassword(index) => self.handle_root_password_key(key, index),
-            Mode::Updating(_) => self.cancel_update(),
+            Mode::RootPassword(index, operation) => {
+                self.handle_root_password_key(key, index, operation)
+            }
+            Mode::Working(_, _) => self.cancel_operation(),
             Mode::LogView => self.handle_log_key(key),
+            Mode::Help => self.handle_help_key(key),
         }
     }
 
@@ -258,6 +274,8 @@ impl TuiApp {
                     self.set_details_tab(DetailsTab::Overview);
                 } else if rect_contains(tabs[1], column, row) {
                     self.set_details_tab(DetailsTab::ReleaseNotes);
+                } else if rect_contains(tabs[2], column, row) {
+                    self.set_details_tab(DetailsTab::Logs);
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -289,8 +307,10 @@ impl TuiApp {
             KeyCode::PageUp | KeyCode::Char('[') => self.scroll_details(false),
             KeyCode::Tab => self.set_details_tab(match self.details_tab {
                 DetailsTab::Overview => DetailsTab::ReleaseNotes,
-                DetailsTab::ReleaseNotes => DetailsTab::Overview,
+                DetailsTab::ReleaseNotes => DetailsTab::Logs,
+                DetailsTab::Logs => DetailsTab::Overview,
             }),
+            KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('a') => {
                 self.mode = Mode::Add;
                 self.input.clear();
@@ -332,10 +352,15 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('c') => self.check_selected(),
-            KeyCode::Char('r') => self.check_all(),
+            KeyCode::Char('C') | KeyCode::Char('r') => self.check_all(),
             KeyCode::Char('u') => {
                 if let Some(index) = self.selected_index() {
                     self.request_update(index);
+                }
+            }
+            KeyCode::Char('U') => {
+                if let Some(index) = self.selected_index() {
+                    self.mode = Mode::ConfirmUninstall(index);
                 }
             }
             _ => {}
@@ -370,8 +395,8 @@ impl TuiApp {
         self.mode = Mode::Normal;
         self.input.clear();
         self.status = Some(match save_result {
-            Ok(()) if token.is_some() => "GitHub token saved. Press r to check all.".to_string(),
-            Ok(()) => "GitHub token cleared. Press r to check all.".to_string(),
+            Ok(()) if token.is_some() => "GitHub token saved. Press C to check all.".to_string(),
+            Ok(()) => "GitHub token cleared. Press C to check all.".to_string(),
             Err(error) => format!("Could not save GitHub token: {error}"),
         });
     }
@@ -426,16 +451,33 @@ impl TuiApp {
         }
     }
 
-    fn handle_root_password_key(&mut self, key: KeyEvent, index: usize) {
+    fn handle_help_key(&mut self, key: KeyEvent) {
+        if matches!(
+            key.code,
+            KeyCode::Esc | KeyCode::Char('q' | '?') | KeyCode::Enter
+        ) {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    fn handle_root_password_key(
+        &mut self,
+        key: KeyEvent,
+        index: usize,
+        operation: PendingOperation,
+    ) {
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
-                self.status = Some("Update cancelled.".to_string());
+                self.status = Some(match operation {
+                    PendingOperation::Update => "Update cancelled.".to_string(),
+                    PendingOperation::Uninstall => "Uninstall cancelled.".to_string(),
+                });
             }
             KeyCode::Enter => {
                 let password = std::mem::take(&mut self.input);
-                self.update_password = Some(password);
-                self.mode = Mode::Updating(index);
+                self.operation_password = Some(password);
+                self.mode = Mode::Working(index, operation);
             }
             KeyCode::Backspace => {
                 self.input.pop();
@@ -467,20 +509,49 @@ impl TuiApp {
                     .get(index)
                     .is_some_and(actions::update_requires_root);
                 self.input.clear();
-                self.update_progress = Some(actions::UpdateProgress::Downloading {
+                self.operation_progress = Some(actions::Progress::Downloading {
                     downloaded: 0,
                     total: None,
                 });
                 self.status = Some(format!("Update confirmed for {name}. Preparing..."));
+                actions::log_top_level(&format!("Install confirmed for {name}."));
                 self.mode = if requires_root {
-                    Mode::RootPassword(index)
+                    Mode::RootPassword(index, PendingOperation::Update)
                 } else {
-                    Mode::Updating(index)
+                    Mode::Working(index, PendingOperation::Update)
                 };
             }
             KeyCode::Char('n') | KeyCode::Esc => {
                 self.mode = Mode::Normal;
                 self.status = Some("Update cancelled.".to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_uninstall_confirmation_key(&mut self, key: KeyEvent, index: usize) {
+        match key.code {
+            KeyCode::Char('y') => {
+                let name = self.app_name(index);
+                let requires_root = self
+                    .catalog
+                    .apps
+                    .get(index)
+                    .is_some_and(actions::uninstall_requires_root);
+                self.input.clear();
+                self.operation_progress = Some(actions::Progress::Uninstalling);
+                self.status = Some(format!("Uninstall confirmed for {name}. Preparing..."));
+                actions::log_top_level(&format!("Uninstall confirmed for {name}."));
+                self.mode = if requires_root {
+                    Mode::RootPassword(index, PendingOperation::Uninstall)
+                } else {
+                    self.start_uninstall(index);
+                    Mode::Working(index, PendingOperation::Uninstall)
+                };
+            }
+            KeyCode::Char('n') | KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.status = Some("Uninstall cancelled.".to_string());
             }
             _ => {}
         }
@@ -627,7 +698,8 @@ impl TuiApp {
         if indices.is_empty() || self.check_receiver.is_some() {
             return;
         }
-        let worker_count = indices.len().clamp(1, 8);
+        let check_count = indices.len();
+        let worker_count = check_count.clamp(1, 8);
         let apps = Arc::new(self.catalog.apps.clone());
         let github_token = self.catalog.github_token.clone();
         let queue = Arc::new(Mutex::new(VecDeque::from(indices)));
@@ -677,6 +749,9 @@ impl TuiApp {
         });
         self.check_receiver = Some(receiver);
         self.status = Some("Checking for updates...".to_string());
+        actions::log_top_level(&format!(
+            "Checking {check_count} application(s) for updates."
+        ));
     }
 
     fn poll_check(&mut self) {
@@ -719,14 +794,13 @@ impl TuiApp {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.check_receiver = None;
                     let _ = self.save_catalog();
-                    self.status = Some(
-                        if received {
-                            "Check complete."
-                        } else {
-                            "Check worker stopped."
-                        }
-                        .to_string(),
-                    );
+                    let message = if received {
+                        "Check complete."
+                    } else {
+                        "Check worker stopped."
+                    };
+                    actions::log_top_level(message);
+                    self.status = Some(message.to_string());
                     return;
                 }
             }
@@ -778,71 +852,102 @@ impl TuiApp {
     }
 
     fn start_update(&mut self, index: usize) {
-        let Some(app) = self.catalog.apps.get(index).cloned() else {
-            self.mode = Mode::Normal;
-            return;
-        };
-        if app.disabled {
+        if self.catalog.apps.get(index).is_some_and(|app| app.disabled) {
             self.mode = Mode::Normal;
             self.status = Some("Enable the application before updating it.".to_string());
             return;
         }
+        self.spawn_operation(index, PendingOperation::Update);
+    }
+
+    fn start_uninstall(&mut self, index: usize) {
+        self.spawn_operation(index, PendingOperation::Uninstall);
+    }
+
+    fn spawn_operation(&mut self, index: usize, operation: PendingOperation) {
+        let Some(app) = self.catalog.apps.get(index).cloned() else {
+            self.mode = Mode::Normal;
+            return;
+        };
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let worker_sender = sender.clone();
-        let password = self.update_password.take();
+        let password = self.operation_password.take();
         thread::spawn(move || {
-            let result = actions::perform_update_cancellable(
-                &app,
-                worker_cancel,
-                password,
-                move |progress| {
-                    let _ = worker_sender.send(UpdateMessage::Progress(progress));
-                },
-            );
-            let _ = sender.send(UpdateMessage::Finished(result));
+            let on_progress = move |progress| {
+                let _ = worker_sender.send(OperationMessage::Progress(progress));
+            };
+            let result = match operation {
+                PendingOperation::Update => {
+                    actions::perform_update_cancellable(&app, worker_cancel, password, on_progress)
+                }
+                PendingOperation::Uninstall => actions::perform_uninstall_cancellable(
+                    &app,
+                    worker_cancel,
+                    password,
+                    on_progress,
+                ),
+            };
+            let _ = sender.send(OperationMessage::Finished(result));
         });
-        self.update_cancel = cancel;
-        self.update_receiver = Some(receiver);
-        self.update_progress = Some(actions::UpdateProgress::Downloading {
-            downloaded: 0,
-            total: None,
+        self.operation_cancel = cancel;
+        self.operation_receiver = Some(receiver);
+        self.operation_progress = Some(match operation {
+            PendingOperation::Update => actions::Progress::Downloading {
+                downloaded: 0,
+                total: None,
+            },
+            PendingOperation::Uninstall => actions::Progress::Uninstalling,
         });
     }
 
-    fn poll_update(&mut self, index: usize) {
-        let Some(receiver) = self.update_receiver.take() else {
+    fn poll_operation(&mut self, index: usize, operation: PendingOperation) {
+        let Some(receiver) = self.operation_receiver.take() else {
             return;
         };
         loop {
             match receiver.try_recv() {
-                Ok(UpdateMessage::Progress(progress)) => {
-                    self.update_progress = Some(progress);
+                Ok(OperationMessage::Progress(progress)) => {
+                    self.operation_progress = Some(progress);
                 }
-                Ok(UpdateMessage::Finished(result)) => {
-                    self.finish_update(index, result);
+                Ok(OperationMessage::Finished(result)) => {
+                    self.finish_operation(index, operation, result);
                     return;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    self.update_receiver = Some(receiver);
+                    self.operation_receiver = Some(receiver);
                     return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.mode = Mode::Normal;
-                    self.status = Some("Update worker stopped unexpectedly.".to_string());
+                    self.status = Some(
+                        match operation {
+                            PendingOperation::Update => "Update worker stopped unexpectedly.",
+                            PendingOperation::Uninstall => "Uninstall worker stopped unexpectedly.",
+                        }
+                        .to_string(),
+                    );
                     return;
                 }
             }
         }
     }
 
-    fn cancel_update(&mut self) {
-        self.update_cancel.store(true, Ordering::SeqCst);
-        self.status = Some("Cancelling update...".to_string());
+    fn cancel_operation(&mut self) {
+        self.operation_cancel.store(true, Ordering::SeqCst);
+        self.status = Some(match self.mode {
+            Mode::Working(_, PendingOperation::Uninstall) => "Cancelling uninstall...".to_string(),
+            _ => "Cancelling update...".to_string(),
+        });
     }
 
-    fn finish_update(&mut self, index: usize, result: Result<String, String>) {
+    fn finish_operation(
+        &mut self,
+        index: usize,
+        operation: PendingOperation,
+        result: Result<String, String>,
+    ) {
         let Some(mut app) = self.catalog.apps.get(index).cloned() else {
             self.mode = Mode::Normal;
             return;
@@ -850,22 +955,37 @@ impl TuiApp {
         let name = app.name.clone();
         self.mode = Mode::Normal;
         match result {
-            Ok(message) => {
-                if app.executable.is_some() {
-                    if let Ok(version) = actions::detect_installed_version(&mut app) {
-                        if let Some(target) = self.catalog.apps.get_mut(index) {
-                            target.detected_version = version;
-                            target.package_latest_version = app.package_latest_version.clone();
-                            target.installation_method = app.installation_method.clone();
+            Ok(message) => match operation {
+                PendingOperation::Update => {
+                    if app.executable.is_some() {
+                        if let Ok(version) = actions::detect_installed_version(&mut app) {
+                            if let Some(target) = self.catalog.apps.get_mut(index) {
+                                target.detected_version = version;
+                                target.package_latest_version = app.package_latest_version.clone();
+                                target.installation_method = app.installation_method.clone();
+                            }
                         }
                     }
+                    let save_result = self.save_catalog();
+                    self.status = Some(match save_result {
+                        Ok(()) => message,
+                        Err(error) => format!("{message}; {error}"),
+                    });
                 }
-                let save_result = self.save_catalog();
-                self.status = Some(match save_result {
-                    Ok(()) => message,
-                    Err(error) => format!("{message}; {error}"),
-                });
-            }
+                PendingOperation::Uninstall => {
+                    if let Some(target) = self.catalog.apps.get_mut(index) {
+                        target.detected_version = None;
+                        target.package_latest_version = None;
+                        target.installation_method = None;
+                    }
+                    let save_result = self.save_catalog();
+                    self.start_check(vec![index]);
+                    self.status = Some(match save_result {
+                        Ok(()) => message,
+                        Err(error) => format!("{message}; {error}"),
+                    });
+                }
+            },
             Err(error) => {
                 if let Some(target) = self.catalog.apps.get_mut(index) {
                     target.last_error = Some(error.clone());
@@ -974,7 +1094,7 @@ impl TuiApp {
             .filter(|app| app.update_available())
             .count();
         let header = Paragraph::new(format!(
-            "Obtineo v{}  |  {} tracked  |  {update_count} updates available",
+            "Obtineo v{}  |  {} tracked  |  {update_count} updates available  | ? for help",
             env!("CARGO_PKG_VERSION"),
             self.catalog.apps.len()
         ))
@@ -1036,30 +1156,20 @@ impl TuiApp {
         frame.render_widget(Clear, details_area);
         frame.render_widget(detail_block, details_area);
         let tabs = details_tab_rects(details_area);
-        draw_detail_tab(
-            frame,
-            tabs[0],
-            "overview",
-            self.details_tab == DetailsTab::Overview,
-        );
-        draw_detail_tab(
-            frame,
-            tabs[1],
-            "release notes",
-            self.details_tab == DetailsTab::ReleaseNotes,
-        );
-        let bullet_area = Rect::new(
-            tabs[0].x.saturating_add(tabs[0].width),
-            tabs[0].y,
-            3,
-            DETAILS_TAB_HEIGHT,
-        );
-        let bullet_area = clip_rect(bullet_area, details_area);
-        if bullet_area.width > 0 && bullet_area.height > 0 {
-            frame.render_widget(
-                Paragraph::new(" • ").style(Style::default().fg(Color::DarkGray)),
-                bullet_area,
-            );
+        for (tab, (details_tab, title)) in tabs.iter().zip([
+            (DetailsTab::Overview, "overview"),
+            (DetailsTab::ReleaseNotes, "release notes"),
+            (DetailsTab::Logs, "logs"),
+        ]) {
+            draw_detail_tab(frame, *tab, title, self.details_tab == details_tab);
+        }
+        for bullet_area in details_tab_bullet_rects(details_area) {
+            if bullet_area.width > 0 && bullet_area.height > 0 {
+                frame.render_widget(
+                    Paragraph::new(" • ").style(Style::default().fg(Color::DarkGray)),
+                    bullet_area,
+                );
+            }
         }
         let content_area = details_content_area(details_area);
         match (&selected_app, self.details_tab) {
@@ -1083,6 +1193,18 @@ impl TuiApp {
                     content_area,
                 );
             }
+            (Some(app), DetailsTab::Logs) => {
+                let path = catalog::log_path_for_app(&app.name);
+                let content = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+                    "No installation or uninstall logs for this application yet.".to_string()
+                });
+                frame.render_widget(
+                    Paragraph::new(format!("{}\n\n{content}", path.display()))
+                        .wrap(Wrap { trim: false })
+                        .scroll((self.detail_scroll, 0)),
+                    content_area,
+                );
+            }
             _ => {
                 frame.render_widget(
                     Paragraph::new("Press 'a' to add an application."),
@@ -1090,12 +1212,9 @@ impl TuiApp {
                 );
             }
         }
-        let status = self.status.clone().unwrap_or_else(|| "Ready.".to_string());
-        let footer = Paragraph::new(format!(
-            "q quit  a add  e edit  d disable  x delete  s settings\nc check  r check all  u update  l log  Tab details\n{status}"
-        ))
-        .block(Block::default().borders(Borders::ALL).title("Controls"))
-        .wrap(Wrap { trim: false });
+        let footer = Paragraph::new(self.dash_lines())
+            .block(Block::default().borders(Borders::ALL).title("Dash"))
+            .wrap(Wrap { trim: false });
         frame.render_widget(footer, footer_area);
 
         if !matches!(&self.mode, Mode::Normal) {
@@ -1104,12 +1223,12 @@ impl TuiApp {
     }
 
     fn draw_dialog(&mut self, frame: &mut Frame) {
-        if let Mode::RootPassword(index) = self.mode.clone() {
-            self.draw_root_password_dialog(frame, index);
+        if let Mode::RootPassword(index, operation) = self.mode.clone() {
+            self.draw_root_password_dialog(frame, index, operation);
             return;
         }
-        if let Mode::Updating(index) = self.mode.clone() {
-            self.draw_update_dialog(frame, index);
+        if let Mode::Working(index, operation) = self.mode.clone() {
+            self.draw_operation_dialog(frame, index, operation);
             return;
         }
         if matches!(&self.mode, Mode::Settings) {
@@ -1133,13 +1252,28 @@ impl TuiApp {
             ),
             Mode::EditApp(_)
             | Mode::Settings
-            | Mode::RootPassword(_)
-            | Mode::Updating(_)
+            | Mode::RootPassword(_, _)
+            | Mode::Working(_, _)
             | Mode::LogView
             | Mode::Normal => return,
+            Mode::Help => (
+                "Shortcuts".to_string(),
+                SHORTCUT_HELP.to_string(),
+                None,
+                "Esc / ? / q close".to_string(),
+            ),
             Mode::ConfirmUpdate(index) => (
                 "Confirm update".to_string(),
                 format!("Update {}?", self.app_name(index)),
+                None,
+                "y yes  n/Esc no".to_string(),
+            ),
+            Mode::ConfirmUninstall(index) => (
+                "Uninstall application".to_string(),
+                format!(
+                    "Uninstall {} from your system?\nUses its package manager or removes installed files.",
+                    self.app_name(index)
+                ),
                 None,
                 "y yes  n/Esc no".to_string(),
             ),
@@ -1237,9 +1371,18 @@ impl TuiApp {
         frame.render_widget(Paragraph::new("Enter save  Esc cancel"), chunks[2]);
     }
 
-    fn draw_root_password_dialog(&mut self, frame: &mut Frame, index: usize) {
+    fn draw_root_password_dialog(
+        &mut self,
+        frame: &mut Frame,
+        index: usize,
+        operation: PendingOperation,
+    ) {
         let name = self.app_name(index);
-        let instructions = format!("Update confirmed. Enter your root password for {name}.");
+        let action = match operation {
+            PendingOperation::Update => "Update",
+            PendingOperation::Uninstall => "Uninstall",
+        };
+        let instructions = format!("{action} confirmed. Enter your root password for {name}.");
         let area = content_dialog_area(
             frame.area(),
             "Administrator password",
@@ -1270,29 +1413,32 @@ impl TuiApp {
         frame.render_widget(Paragraph::new("Enter authenticate  Esc cancel"), chunks[2]);
     }
 
-    fn draw_update_dialog(&mut self, frame: &mut Frame, index: usize) {
+    fn draw_operation_dialog(
+        &mut self,
+        frame: &mut Frame,
+        index: usize,
+        operation: PendingOperation,
+    ) {
         let name = self.app_name(index);
-        let progress = self
-            .update_progress
-            .unwrap_or(actions::UpdateProgress::Downloading {
+        let progress = self.operation_progress.unwrap_or(match operation {
+            PendingOperation::Update => actions::Progress::Downloading {
                 downloaded: 0,
                 total: None,
-            });
-        draw_update_progress(frame, &name, progress);
+            },
+            PendingOperation::Uninstall => actions::Progress::Uninstalling,
+        });
+        draw_operation_progress(frame, &name, operation, progress);
     }
 
     fn draw_log_dialog(&mut self, frame: &mut Frame) {
-        let path = self
-            .selected_index()
-            .map(|index| catalog::log_path_for_app(&self.app_name(index)))
-            .unwrap_or_else(catalog::log_path);
+        let path = catalog::log_path();
         let content = std::fs::read_to_string(&path)
-            .unwrap_or_else(|_| "No log entries for this application yet.".to_string());
+            .unwrap_or_else(|_| "No activity log entries yet.".to_string());
         let text = format!("{}\n\n{content}", path.display());
         let area = log_dialog_area(frame.area(), &text);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title("Update log (j/k to scroll)");
+            .title("Activity log (j/k to scroll)");
         let inner = block.inner(area);
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
@@ -1414,6 +1560,27 @@ impl TuiApp {
             .map(|app| app.name.clone())
             .unwrap_or_else(|| "application".to_string())
     }
+
+    fn dash_lines(&self) -> Vec<Line<'static>> {
+        let status = self.status.clone().unwrap_or_else(|| "Ready.".to_string());
+        let mut lines = vec![Line::from(Span::styled(
+            status,
+            Style::default().fg(Color::Cyan),
+        ))];
+        if let Some(progress) = self.operation_progress {
+            lines.push(Line::from(Span::styled(
+                progress.label(),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        for entry in catalog::recent_log_lines(&catalog::log_path(), 3) {
+            lines.push(Line::from(Span::styled(
+                entry,
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        lines
+    }
 }
 
 fn dashboard_layout(area: Rect, left_percent: u16) -> (Rect, Rect, Rect, Rect) {
@@ -1422,7 +1589,7 @@ fn dashboard_layout(area: Rect, left_percent: u16) -> (Rect, Rect, Rect, Rect) {
         .constraints([
             Constraint::Length(3),
             Constraint::Min(3),
-            Constraint::Length(5),
+            Constraint::Length(7),
         ])
         .split(area);
     let body = Layout::default()
@@ -1460,16 +1627,12 @@ fn panel_percent_from_mouse(list_area: Rect, details_area: Rect, column: u16) ->
 }
 
 fn clip_rect(area: Rect, bounds: Rect) -> Rect {
-    let x = area.x.max(bounds.x);
-    let y = area.y.max(bounds.y);
-    let right = area
-        .x
-        .saturating_add(area.width)
-        .min(bounds.x.saturating_add(bounds.width));
-    let bottom = area
-        .y
-        .saturating_add(area.height)
-        .min(bounds.y.saturating_add(bounds.height));
+    let right_bound = bounds.x.saturating_add(bounds.width);
+    let bottom_bound = bounds.y.saturating_add(bounds.height);
+    let x = area.x.max(bounds.x).min(right_bound);
+    let y = area.y.max(bounds.y).min(bottom_bound);
+    let right = area.x.saturating_add(area.width).min(right_bound);
+    let bottom = area.y.saturating_add(area.height).min(bottom_bound);
     Rect::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
 }
 
@@ -1481,19 +1644,53 @@ fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
 }
 
 const DETAILS_TAB_HEIGHT: u16 = 1;
+const DETAILS_TAB_TITLES: [&str; 3] = ["overview", "release notes", "logs"];
+const SHORTCUT_HELP: &str = "\
+[q]uit
+[a]dd
+[e]dit
+[U]ninstall
+[u]pdate
+[x] delete
+[s]ettings
+[l]og
+[c]heck
+[C] check all
+[d] disable
+[?] help
+Tab details
+[J/K] scroll
+[j/k] navigate";
 
-fn details_tab_rects(area: Rect) -> [Rect; 2] {
+fn details_tab_rects(area: Rect) -> [Rect; 3] {
     let inner = Block::default().borders(Borders::ALL).inner(area);
-    let first_width = 10.min(inner.width);
-    let second_x = inner
-        .x
-        .saturating_add(13)
-        .min(inner.x.saturating_add(inner.width));
-    let second_width = 15.min(inner.width.saturating_sub(second_x.saturating_sub(inner.x)));
-    [
-        Rect::new(inner.x, inner.y, first_width, DETAILS_TAB_HEIGHT),
-        Rect::new(second_x, inner.y, second_width, DETAILS_TAB_HEIGHT),
-    ]
+    let mut offset = 0u16;
+    let mut rects = [Rect::new(inner.x, inner.y, 0, DETAILS_TAB_HEIGHT); 3];
+    for (index, title) in DETAILS_TAB_TITLES.iter().enumerate() {
+        let width = (title.chars().count() + 2) as u16;
+        rects[index] = clip_rect(
+            Rect::new(
+                inner.x.saturating_add(offset),
+                inner.y,
+                width,
+                DETAILS_TAB_HEIGHT,
+            ),
+            inner,
+        );
+        offset = offset.saturating_add(width).saturating_add(3);
+    }
+    rects
+}
+
+fn details_tab_bullet_rects(area: Rect) -> [Rect; 2] {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    let tabs = details_tab_rects(area);
+    let mut bullets = [Rect::new(inner.x, inner.y, 0, DETAILS_TAB_HEIGHT); 2];
+    for index in 0..2 {
+        let start = tabs[index].x.saturating_add(tabs[index].width);
+        bullets[index] = clip_rect(Rect::new(start, inner.y, 3, DETAILS_TAB_HEIGHT), inner);
+    }
+    bullets
 }
 
 fn details_content_area(area: Rect) -> Rect {
@@ -1584,18 +1781,23 @@ impl RichTextTheme for ObtineoTheme {
     }
 }
 
-fn draw_update_progress(frame: &mut Frame, name: &str, progress: actions::UpdateProgress) {
+fn draw_operation_progress(
+    frame: &mut Frame,
+    name: &str,
+    operation: PendingOperation,
+    progress: actions::Progress,
+) {
+    let title = match operation {
+        PendingOperation::Update => "Update in progress",
+        PendingOperation::Uninstall => "Uninstall in progress",
+    };
+    let controls = match operation {
+        PendingOperation::Update => "The result will be shown when installation finishes.",
+        PendingOperation::Uninstall => "The result will be shown when uninstallation finishes.",
+    };
     let instructions = format!("{name}\nPlease wait.");
-    let area = content_dialog_area(
-        frame.area(),
-        "Update in progress",
-        &instructions,
-        Some(""),
-        "The result will be shown when installation finishes.",
-    );
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title("Update in progress");
+    let area = content_dialog_area(frame.area(), title, &instructions, Some(""), controls);
+    let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
@@ -1613,10 +1815,7 @@ fn draw_update_progress(frame: &mut Frame, name: &str, progress: actions::Update
     let bar = format!("[{}{}]", "=".repeat(filled), " ".repeat(10 - filled));
     let label = format!("{} {}%", progress.label(), (ratio * 100.0).round() as u8);
     frame.render_widget(Paragraph::new(format!("{bar} {label}")), chunks[1]);
-    frame.render_widget(
-        Paragraph::new("The result will be shown when installation finishes."),
-        chunks[2],
-    );
+    frame.render_widget(Paragraph::new(controls), chunks[2]);
 }
 
 fn app_row(
@@ -1995,11 +2194,11 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
-            update_receiver: None,
-            update_cancel: Arc::new(AtomicBool::new(false)),
-            update_progress: None,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
             check_receiver: None,
-            update_password: None,
+            operation_password: None,
         };
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Add));
@@ -2044,11 +2243,11 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
-            update_receiver: None,
-            update_cancel: Arc::new(AtomicBool::new(false)),
-            update_progress: None,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
             check_receiver: None,
-            update_password: None,
+            operation_password: None,
         };
 
         let backend = TestBackend::new(120, 40);
@@ -2074,10 +2273,14 @@ mod tests {
         assert!(!content.contains("Override:"));
         assert!(content.contains("[overview]"));
         assert!(content.contains("[release notes]"));
+        assert!(content.contains("[logs]"));
         assert!(!content.contains("[update]"));
         assert!(content.contains("Details (J/K to scroll)"));
         assert!(!content.contains("[/]"));
         assert!(content.contains("•"));
+        assert!(content.contains("| ? for help"));
+        assert!(content.contains("Dash"));
+        assert!(!content.contains("q quit  a add"));
         assert!(!content.contains("Fixed bugs"));
 
         app.set_details_tab(DetailsTab::ReleaseNotes);
@@ -2118,11 +2321,11 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
-            update_receiver: None,
-            update_cancel: Arc::new(AtomicBool::new(false)),
-            update_progress: None,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
             check_receiver: Some(std::sync::mpsc::channel().1),
-            update_password: None,
+            operation_password: None,
         };
         app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::EditApp(0)));
@@ -2220,11 +2423,11 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
-            update_receiver: None,
-            update_cancel: Arc::new(AtomicBool::new(false)),
-            update_progress: None,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
             check_receiver: None,
-            update_password: None,
+            operation_password: None,
         };
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Settings));
@@ -2385,11 +2588,11 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
-            update_receiver: None,
-            update_cancel: Arc::new(AtomicBool::new(false)),
-            update_progress: None,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
             check_receiver: None,
-            update_password: None,
+            operation_password: None,
         };
         let names: Vec<String> = app
             .sorted_app_indices()
@@ -2478,7 +2681,7 @@ mod tests {
             .draw(|frame| {
                 for (tab, title) in details_tab_rects(details_area)
                     .into_iter()
-                    .zip(["overview", "release notes"])
+                    .zip(DETAILS_TAB_TITLES)
                 {
                     draw_detail_tab(frame, tab, title, false);
                 }
@@ -2487,6 +2690,9 @@ mod tests {
             .unwrap();
         for tab in details_tab_rects(Rect::new(0, 0, 20, 10)) {
             assert!(tab.x.saturating_add(tab.width) <= 20);
+        }
+        for bullet in details_tab_bullet_rects(Rect::new(0, 0, 20, 10)) {
+            assert!(bullet.x.saturating_add(bullet.width) <= 20);
         }
     }
 
@@ -2531,6 +2737,18 @@ mod tests {
                 Some(""),
                 "The result will be shown when installation finishes.",
             ),
+            (
+                "Uninstall application",
+                "Uninstall repo from your system?",
+                None,
+                "y yes  n/Esc no",
+            ),
+            (
+                "Uninstall in progress",
+                "repo\nPlease wait.",
+                Some(""),
+                "The result will be shown when uninstallation finishes.",
+            ),
         ] {
             let area = content_dialog_area(terminal, title, body, input, controls);
             assert!(area.height <= 8, "{title} was too tall: {area:?}");
@@ -2564,21 +2782,24 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
-            update_receiver: None,
-            update_cancel: Arc::new(AtomicBool::new(false)),
-            update_progress: None,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
             check_receiver: None,
-            update_password: None,
+            operation_password: None,
         };
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert!(matches!(app.mode, Mode::Updating(0)));
+        assert!(matches!(
+            app.mode,
+            Mode::Working(0, PendingOperation::Update)
+        ));
         assert!(app
             .status
             .as_deref()
             .is_some_and(|status| status.contains("Update confirmed")));
-        assert!(app.update_progress.is_some());
+        assert!(app.operation_progress.is_some());
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.update_cancel.load(Ordering::SeqCst));
+        assert!(app.operation_cancel.load(Ordering::SeqCst));
 
         app.catalog.apps[0].latest_version = Some("1.0".to_string());
         app.catalog.apps[0].detected_version = Some("1.0".to_string());
@@ -2607,11 +2828,11 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
-            update_receiver: None,
-            update_cancel: Arc::new(AtomicBool::new(false)),
-            update_progress: None,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
             check_receiver: None,
-            update_password: None,
+            operation_password: None,
         };
         app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
         assert_eq!(app.log_scroll, 1);
@@ -2630,7 +2851,7 @@ mod tests {
         let mut app = TuiApp {
             catalog,
             selected: 0,
-            mode: Mode::RootPassword(0),
+            mode: Mode::RootPassword(0, PendingOperation::Update),
             input: "secret".to_string(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -2641,11 +2862,11 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
-            update_receiver: None,
-            update_cancel: Arc::new(AtomicBool::new(false)),
-            update_progress: None,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
             check_receiver: None,
-            update_password: None,
+            operation_password: None,
         };
 
         let backend = TestBackend::new(100, 30);
@@ -2679,11 +2900,11 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
-            update_receiver: None,
-            update_cancel: Arc::new(AtomicBool::new(false)),
-            update_progress: None,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
             check_receiver: None,
-            update_password: None,
+            operation_password: None,
         };
         assert_eq!(app.left_panel_percent(), 40);
         let (_, list_area, details_area, _) =
@@ -2719,11 +2940,11 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
-            update_receiver: None,
-            update_cancel: Arc::new(AtomicBool::new(false)),
-            update_progress: None,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
             check_receiver: None,
-            update_password: None,
+            operation_password: None,
         };
 
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
@@ -2796,5 +3017,222 @@ mod tests {
             terminal_area,
         );
         assert_eq!(app.detail_scroll, 0);
+    }
+
+    fn test_app(catalog: Catalog) -> TuiApp {
+        TuiApp {
+            catalog,
+            selected: 0,
+            mode: Mode::Normal,
+            input: String::new(),
+            override_input: String::new(),
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
+            detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
+            log_scroll: 0,
+            status: None,
+            should_quit: false,
+            operation_receiver: None,
+            operation_cancel: Arc::new(AtomicBool::new(false)),
+            operation_progress: None,
+            check_receiver: None,
+            operation_password: None,
+        }
+    }
+
+    fn rendered_content(app: &mut TuiApp, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    }
+
+    fn rendered_rect_content(app: &mut TuiApp, width: u16, height: u16, area: Rect) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for row in area.y..area.y.saturating_add(area.height).min(height) {
+            for column in area.x..area.x.saturating_add(area.width).min(width) {
+                text.push_str(buffer[(column, row)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn help_dialog_lists_shortcuts() {
+        let mut app = test_app(Catalog::default());
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Help));
+        let content = rendered_content(&mut app, 110, 40);
+        assert!(content.contains("Shortcuts"));
+        for shortcut in [
+            "[q]uit",
+            "[a]dd",
+            "[e]dit",
+            "[U]ninstall",
+            "[u]pdate",
+            "[x] delete",
+            "[s]ettings",
+            "[l]og",
+            "[c]heck",
+            "[C] check all",
+            "[d] disable",
+            "[?] help",
+        ] {
+            assert!(content.contains(shortcut), "missing shortcut {shortcut}");
+        }
+        assert!(content.contains("| ? for help"));
+        assert!(SHORTCUT_HELP.lines().count() > 10);
+        assert!(SHORTCUT_HELP.lines().any(|line| line == "[C] check all"));
+        assert!(SHORTCUT_HELP.lines().any(|line| line == "[d] disable"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn uppercase_c_checks_all_enabled_apps() {
+        let mut app = test_app(Catalog::default());
+        app.handle_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE));
+        assert!(app
+            .status
+            .as_deref()
+            .is_some_and(|status| status.contains("No enabled applications")));
+    }
+
+    #[test]
+    fn uninstall_key_confirms_and_starts_uninstall_progress() {
+        let _env_guard = catalog::STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _storage = IsolatedStorage::new("uninstall-key");
+        let mut catalog = Catalog::default();
+        catalog
+            .apps
+            .push(parse_add_input("https://github.com/fish-shell/fish-shell").unwrap());
+        let mut app = test_app(catalog);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::ConfirmUninstall(0)));
+        let content = rendered_content(&mut app, 100, 30);
+        assert!(content.contains("Uninstall application"));
+        assert!(content.contains("Uninstall fish-shell from your system?"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app
+            .status
+            .as_deref()
+            .is_some_and(|status| status.contains("Uninstall cancelled")));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.mode,
+            Mode::Working(0, PendingOperation::Uninstall)
+        ));
+        assert_eq!(
+            app.operation_progress,
+            Some(actions::Progress::Uninstalling)
+        );
+        assert!(app
+            .status
+            .as_deref()
+            .is_some_and(|status| status.contains("Uninstall confirmed")));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.operation_cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn logs_tab_shows_only_selected_app_log() {
+        let _env_guard = catalog::STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let storage = IsolatedStorage::new("logs-tab");
+        let mut catalog = Catalog::default();
+        catalog
+            .apps
+            .push(parse_add_input("https://github.com/fish-shell/fish-shell").unwrap());
+        catalog
+            .apps
+            .push(parse_add_input("https://github.com/Joplin/Joplin").unwrap());
+        std::fs::create_dir_all(catalog::log_path().parent().unwrap()).unwrap();
+        std::fs::write(catalog::log_path(), "top-level check event\n").unwrap();
+        let fish_log = catalog::log_path_for_app("fish-shell");
+        std::fs::create_dir_all(fish_log.parent().unwrap()).unwrap();
+        std::fs::write(&fish_log, "fish install detail\nfish uninstall detail\n").unwrap();
+        let joplin_log = catalog::log_path_for_app("Joplin");
+        std::fs::create_dir_all(joplin_log.parent().unwrap()).unwrap();
+        std::fs::write(&joplin_log, "joplin install detail\n").unwrap();
+
+        let mut app = test_app(catalog);
+        assert_eq!(app.details_tab, DetailsTab::Overview);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.details_tab, DetailsTab::ReleaseNotes);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.details_tab, DetailsTab::Logs);
+        let terminal_area = Rect::new(0, 0, 120, 40);
+        let (_, _, details_area, _) = dashboard_layout(terminal_area, app.left_panel_percent());
+        let content = rendered_rect_content(&mut app, 120, 40, details_content_area(details_area));
+        assert!(content.contains("fish install detail"));
+        assert!(content.contains("fish uninstall detail"));
+        assert!(!content.contains("joplin install detail"));
+        assert!(!content.contains("top-level check event"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.details_tab, DetailsTab::Overview);
+        drop(storage);
+    }
+
+    #[test]
+    fn dash_shows_status_progress_and_recent_top_level_activity() {
+        let _env_guard = catalog::STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let storage = IsolatedStorage::new("dash");
+        let mut catalog = Catalog::default();
+        catalog
+            .apps
+            .push(parse_add_input("https://github.com/fish-shell/fish-shell").unwrap());
+        std::fs::create_dir_all(catalog::log_path().parent().unwrap()).unwrap();
+        std::fs::write(
+            catalog::log_path(),
+            "oldest check line\nInstall started for fish.\nUninstall started for Joplin.\nRunning unzip -q archive.zip\n",
+        )
+        .unwrap();
+        let fish_log = catalog::log_path_for_app("fish-shell");
+        std::fs::create_dir_all(fish_log.parent().unwrap()).unwrap();
+        std::fs::write(&fish_log, "per-app unzip detail\n").unwrap();
+
+        let mut app = test_app(catalog);
+        app.status = Some("Checking for updates...".to_string());
+        app.operation_progress = Some(actions::Progress::Uninstalling);
+        let content = rendered_content(&mut app, 120, 40);
+        assert!(content.contains("Checking for updates..."));
+        assert!(content.contains("Uninstalling application"));
+        assert!(content.contains("Install started for fish."));
+        assert!(content.contains("Uninstall started for Joplin."));
+        assert!(content.contains("Running unzip -q archive.zip"));
+        assert!(!content.contains("oldest check line"));
+        assert!(!content.contains("per-app unzip detail"));
+        assert!(!content.contains("q quit  a add"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::LogView));
+        let content = rendered_content(&mut app, 120, 40);
+        assert!(content.contains("oldest check line"));
+        assert!(content.contains("Activity log"));
+        drop(storage);
     }
 }

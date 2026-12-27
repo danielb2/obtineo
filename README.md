@@ -14,7 +14,8 @@ by Obtainium and Updainium. It does not connect to or modify either project.
 - Edit, delete, disable, and re-enable applications.
 - Updates sort first and are marked with `*` plus status colors; apps sort
   alphabetically, with disabled apps last. Version columns align to the window edge.
-- Update progress indication, persistent logs, and explicit confirmation.
+- Update and uninstall progress indication, a Dash activity footer, and persistent
+  top-level and per-app logs with explicit confirmation.
 - A local TOML catalog and keyboard-driven Ratatui dialogs.
 
 ## Run
@@ -33,22 +34,29 @@ obtineo -v
 
 ## Controls
 
-- `q`: quit
+Press `?` at any time for the shortcut list. The top bar also shows `| ? for help`.
+
+- `[q]uit`: quit
+- `[a]dd`: open the add-application dialog
+- `[e]dit`: edit URL, executable, version flag, and installed-version override separately
+- `[U]ninstall`: uninstall the selected software after confirmation (keeps it tracked)
+- `[u]pdate`: update after confirmation
+- `[x] delete` or Delete: delete the app from Obtineo after confirmation
+- `[s]ettings`: open settings and edit the GitHub token
+- `[l]og`: open the top-level Obtineo activity log
+- `c`: check the selected application
+- `C` (or `r`): check all enabled applications
+- `d`: disable or enable the selected application
 - `j` / `k` or arrow keys: move between applications
 - `J` / `K`: scroll the details/right pane
-- `a`: open the add-application dialog
-- `e`: edit URL, executable, version flag, and installed-version override separately
-- `d`: disable or enable the selected application
-- `x` or Delete: delete after confirmation
-- `c`: check the selected application
-- `r`: check all enabled applications
-- `s`: open settings and edit the GitHub token
-- `u`: update after confirmation
-- `Esc`: cancel the active download or installation
-- `l`: open the selected application's update log
-- `Tab`: switch between Overview and Release notes in the details pane
+- `Tab`: switch between Overview, Release notes, and Logs in the details pane
+- `Esc`: cancel the active download, installation, or uninstallation
 - Mouse: click apps, detail tabs, and edit fields; scroll the list, details, or log viewer
 - `[` / `]` or Page Up / Page Down: scroll the details pane or log viewer
+
+The **Dash** footer shows the current status and progress plus the most recent
+lines from the top-level log. The `[logs]` details tab shows only install and
+uninstall log lines for the selected application.
 
 ## Adding an application
 
@@ -114,6 +122,17 @@ binary archives. The result is shown in the interface and appended to the log.
 Before updating, Obtineo explains when an app is already current or when a
 package manager is behind the latest GitHub release.
 
+## Uninstall behavior
+
+Press `U` to uninstall the selected application from your system. Obtineo uses
+the detected package manager's native uninstall command, or removes installed
+application bundles/binaries when no package manager is detected. Uninstalling
+keeps the app in Obtineo's catalog so you can reinstall or update it later; use
+`x` to stop tracking it. Root-required uninstalls prompt for the administrator
+password. Install, uninstall, and check events are appended to the top-level
+log, while install and uninstall details for a specific app are written to its
+per-app log and shown in the `[logs]` details tab.
+
 ## XDG storage
 
 On non-Windows platforms, Obtineo follows XDG base-directory conventions:
@@ -122,7 +141,8 @@ On non-Windows platforms, Obtineo follows XDG base-directory conventions:
 Config:    ~/.config/obtineo/config.toml (tracked-app registry and settings)
 Metadata:  ~/.local/share/obtineo/metadata.toml (releaseNotes and runtime data)
 Downloads: ~/.local/share/obtineo/downloads
-Logs:      ~/.local/share/obtineo/logs/<app>/install.log
+Logs:      ~/.local/share/obtineo/logs/obtineo.log (top-level activity)
+           ~/.local/share/obtineo/logs/<app>/install.log (per-app installs/uninstalls)
 ```
 
 `XDG_CONFIG_HOME` and `XDG_DATA_HOME` override the respective base directories.
