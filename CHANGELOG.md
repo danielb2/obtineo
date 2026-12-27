@@ -2,6 +2,18 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.3.0 - 2026-12-27
+
+### Features
+- Added GitHub token settings, authenticated release checks, latest release dates, and repository About descriptions.
+- Added mouse navigation, clickable edit fields, bracket-style detail tabs, and Markdown-rendered release notes.
+- Added compact content-sized edit dialogs with separate URL, executable, version-flag, and installed-version override fields.
+- Added case-sensitive J/K scrolling and lowercase j/k app navigation, plus aligned, sorted, color-coded app rows.
+
+### Fixes
+- Fixed unauthenticated GitHub rate-limit failures and mouse row alignment.
+- Simplified repository configuration to direct URLs and removed unused source variants.
+
 ## 0.2.0 - 2026-12-27
 
 ### Features
