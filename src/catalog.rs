@@ -7,11 +7,36 @@ use std::path::{Path, PathBuf};
 pub const CONFIG_DIR_VARIABLE: &str = "OBTINEO_CONFIG_DIR";
 pub const DATA_DIR_VARIABLE: &str = "OBTINEO_DATA_DIR";
 
+#[cfg(test)]
+pub(crate) static STORAGE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+fn test_storage_dir() -> &'static Path {
+    use std::sync::OnceLock;
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "obtineo-test-storage-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).expect("create isolated test storage");
+        directory
+    })
+}
+
 pub fn config_dir() -> PathBuf {
     if let Some(value) = std::env::var_os(CONFIG_DIR_VARIABLE) {
         if !value.is_empty() {
             return PathBuf::from(value);
         }
+    }
+    #[cfg(test)]
+    if std::env::var_os(DATA_DIR_VARIABLE).is_none_or(|value| value.is_empty()) {
+        return test_storage_dir().join("config");
     }
     // Preserve the old test/development override for both locations.
     if let Some(value) = std::env::var_os(DATA_DIR_VARIABLE) {
@@ -28,7 +53,10 @@ pub fn data_dir() -> PathBuf {
             return PathBuf::from(value);
         }
     }
-    default_data_dir()
+    #[cfg(test)]
+    return test_storage_dir().join("data");
+    #[cfg(not(test))]
+    return default_data_dir();
 }
 
 pub fn config_path() -> PathBuf {
@@ -484,5 +512,19 @@ mod tests {
         assert_ne!(fish, joplin);
         assert!(fish.ends_with("install.log"));
         assert!(joplin.ends_with("install.log"));
+    }
+
+    #[test]
+    fn default_test_storage_is_isolated_from_production() {
+        let _env_guard = STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = test_storage_dir();
+        assert!(config_dir().starts_with(root));
+        assert!(data_dir().starts_with(root));
+        assert!(config_path().starts_with(root));
+        assert!(catalog_path().starts_with(root));
+        assert_ne!(config_dir(), default_config_dir());
+        assert_ne!(data_dir(), default_data_dir());
     }
 }

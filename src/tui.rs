@@ -1938,7 +1938,46 @@ mod tests {
     use crossterm::event::KeyModifiers;
     use ratatui::{backend::TestBackend, Terminal};
 
-    static CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct IsolatedStorage {
+        directory: std::path::PathBuf,
+        previous_config: Option<std::ffi::OsString>,
+        previous_data: Option<std::ffi::OsString>,
+    }
+
+    impl IsolatedStorage {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let directory =
+                std::env::temp_dir().join(format!("obtineo-{tag}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let previous_config = std::env::var_os(catalog::CONFIG_DIR_VARIABLE);
+            let previous_data = std::env::var_os(catalog::DATA_DIR_VARIABLE);
+            std::env::set_var(catalog::CONFIG_DIR_VARIABLE, &directory);
+            std::env::set_var(catalog::DATA_DIR_VARIABLE, &directory);
+            Self {
+                directory,
+                previous_config,
+                previous_data,
+            }
+        }
+    }
+
+    impl Drop for IsolatedStorage {
+        fn drop(&mut self) {
+            match self.previous_config.take() {
+                Some(value) => std::env::set_var(catalog::CONFIG_DIR_VARIABLE, value),
+                None => std::env::remove_var(catalog::CONFIG_DIR_VARIABLE),
+            }
+            match self.previous_data.take() {
+                Some(value) => std::env::set_var(catalog::DATA_DIR_VARIABLE, value),
+                None => std::env::remove_var(catalog::DATA_DIR_VARIABLE),
+            }
+            std::fs::remove_dir_all(&self.directory).ok();
+        }
+    }
 
     #[test]
     fn add_key_renders_a_visible_dialog() {
@@ -2055,20 +2094,11 @@ mod tests {
 
     #[test]
     fn edit_dialog_separates_url_executable_flag_and_override() {
-        let _env_guard = CONFIG_ENV_LOCK
+        let _env_guard = catalog::STORAGE_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "obtineo-edit-fields-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let previous_config_dir = std::env::var_os(catalog::CONFIG_DIR_VARIABLE);
-        std::env::set_var(catalog::CONFIG_DIR_VARIABLE, &directory);
+        let storage = IsolatedStorage::new("edit-fields");
+        let directory = storage.directory.clone();
 
         let mut catalog = Catalog::default();
         let mut tracked = parse_add_input("https://github.com/fish-shell/fish-shell").unwrap();
@@ -2165,28 +2195,16 @@ mod tests {
         assert_eq!(loaded.apps[0].version_flag, "-V");
         assert_eq!(loaded.apps[0].installed_version.as_deref(), Some("4.8.0"));
 
-        if let Some(value) = previous_config_dir {
-            std::env::set_var(catalog::CONFIG_DIR_VARIABLE, value);
-        } else {
-            std::env::remove_var(catalog::CONFIG_DIR_VARIABLE);
-        }
-        std::fs::remove_dir_all(directory).ok();
+        drop(storage);
     }
 
     #[test]
     fn settings_masks_and_persists_github_token() {
-        let _env_guard = CONFIG_ENV_LOCK
+        let _env_guard = catalog::STORAGE_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory =
-            std::env::temp_dir().join(format!("obtineo-settings-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let previous_config_dir = std::env::var_os(catalog::CONFIG_DIR_VARIABLE);
-        std::env::set_var(catalog::CONFIG_DIR_VARIABLE, &directory);
+        let storage = IsolatedStorage::new("settings");
+        let directory = storage.directory.clone();
 
         let mut app = TuiApp {
             catalog: Catalog::default(),
@@ -2241,12 +2259,7 @@ mod tests {
         let loaded = catalog::load_from(&path).unwrap();
         assert_eq!(loaded.github_token, None);
 
-        if let Some(value) = previous_config_dir {
-            std::env::set_var(catalog::CONFIG_DIR_VARIABLE, value);
-        } else {
-            std::env::remove_var(catalog::CONFIG_DIR_VARIABLE);
-        }
-        std::fs::remove_dir_all(directory).ok();
+        drop(storage);
     }
 
     #[test]
