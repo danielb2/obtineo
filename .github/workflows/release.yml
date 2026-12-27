@@ -17,6 +17,12 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# CI and Release share the same build matrix for a commit, so serialize them to
+# avoid competing for the same limited macOS arm64 hosted runners.
+concurrency:
+  group: builds-${{ github.sha }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build ${{ matrix.name }}
@@ -26,7 +32,7 @@ jobs:
       matrix:
         include:
           - name: macos-aarch64
-            os: macos-15
+            os: macos-latest
             target: aarch64-apple-darwin
           - name: macos-x86_64
             os: macos-15-intel
