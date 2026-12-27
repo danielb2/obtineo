@@ -1130,7 +1130,9 @@ fn run_command_with_input(
             let _ = child.wait();
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
-            log_event("Operation cancelled.");
+            if log_commands {
+                log_event("Operation cancelled.");
+            }
             return Err("Operation cancelled.".to_string());
         }
         match child.try_wait() {
@@ -1161,10 +1163,14 @@ fn run_command_with_input(
         } else {
             format!("{program} exited with {}.", output.status)
         };
-        log_event(&error);
+        if log_commands {
+            log_event(&error);
+        }
         return Err(error);
     }
-    log_event(&format!("{program} completed successfully."));
+    if log_commands {
+        log_event(&format!("{program} completed successfully."));
+    }
     Ok(output)
 }
 
