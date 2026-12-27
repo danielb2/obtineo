@@ -83,6 +83,12 @@ name, display name, and bundle identifier values, then reads
 `CFBundleShortVersionString` or `CFBundleVersion` from `Contents/Info.plist`.
 Release asset types such as DMG, PKG, and app ZIP files inform this detection.
 
+Obtineo also detects installations through Homebrew, apt, apk, mise, asdf,
+pacman, dnf, nix, winget, and choco, using executable and repository names as
+package-name candidates. When a manager installation is found, updates use that
+manager’s native upgrade command. Otherwise, Obtineo downloads the selected
+GitHub release asset. The detected method is shown as `installation` in Overview.
+
 ## Update behavior
 
 Obtineo uses GitHub’s API. It tries the latest release first, then tags, then
@@ -98,8 +104,9 @@ hourly limit; without any token, requests remain unauthenticated. Press `r`
 after saving to refresh all enabled applications.
 
 After confirmation, Obtineo displays staged download, extraction, and installation
-progress and installs the asset instead of merely opening it. Root-required installs
-open a centered, masked password modal and authenticate with `sudo -S`. Existing downloads
+progress and installs the asset instead of merely opening it. Package-manager updates
+use their native upgrade commands. Root-required package managers and installers open
+a centered, masked password modal and authenticate with `sudo -S`. Existing downloads
 are reused from the cache instead of being downloaded again. Supported handlers
 include macOS DMG/PKG/app
 archives, Windows MSI/EXE installers, Linux DEB/RPM/AppImage packages, and

@@ -101,6 +101,7 @@ enum CheckMessage {
     Finished {
         index: usize,
         detected: Option<String>,
+        installation_method: Option<String>,
         result: Result<checker::CheckResult, String>,
     },
 }
@@ -421,23 +422,22 @@ impl TuiApp {
         match key.code {
             KeyCode::Char('y') => {
                 let name = self.app_name(index);
-                let requires_root = self.catalog.apps.get(index).is_some_and(|app| {
-                    app.asset_name.as_deref().is_some_and(|asset| {
-                        let asset = asset.to_ascii_lowercase();
-                        asset.ends_with(".pkg")
-                            || asset.ends_with(".dmg")
-                            || asset.ends_with(".deb")
-                            || asset.ends_with(".rpm")
-                            || asset.ends_with(".app.zip")
-                    })
-                });
+                let requires_root = self
+                    .catalog
+                    .apps
+                    .get(index)
+                    .is_some_and(actions::update_requires_root);
                 self.input.clear();
+                self.update_progress = Some(actions::UpdateProgress::Downloading {
+                    downloaded: 0,
+                    total: None,
+                });
+                self.status = Some(format!("Update confirmed for {name}. Preparing..."));
                 self.mode = if requires_root {
                     Mode::RootPassword(index)
                 } else {
                     Mode::Updating(index)
                 };
-                self.status = Some(format!("Updating {name}..."));
             }
             KeyCode::Char('n') | KeyCode::Esc => {
                 self.mode = Mode::Normal;
@@ -524,6 +524,7 @@ impl TuiApp {
                 updated.latest_release_date = None;
                 updated.release_notes = None;
                 updated.project_description = None;
+                updated.installation_method = None;
                 updated.asset_url = None;
                 updated.asset_name = None;
                 updated.last_error = None;
@@ -614,11 +615,12 @@ impl TuiApp {
                         app.asset_url = check.asset_url.clone();
                         app.asset_name = check.asset_name.clone();
                     }
-                    let detected = actions::detect_installed_version(&app).ok().flatten();
+                    let detected = actions::detect_installed_version(&mut app).ok().flatten();
                     if sender
                         .send(CheckMessage::Finished {
                             index,
                             detected,
+                            installation_method: app.installation_method.clone(),
                             result,
                         })
                         .is_err()
@@ -645,11 +647,13 @@ impl TuiApp {
                 Ok(CheckMessage::Finished {
                     index,
                     detected,
+                    installation_method,
                     result,
                 }) => {
                     received = true;
                     if let Some(app) = self.catalog.apps.get_mut(index) {
                         app.detected_version = detected;
+                        app.installation_method = installation_method;
                         match result {
                             Ok(check) => {
                                 app.latest_version = Some(check.latest_version);
@@ -779,7 +783,7 @@ impl TuiApp {
     }
 
     fn finish_update(&mut self, index: usize, result: Result<String, String>) {
-        let Some(app) = self.catalog.apps.get(index).cloned() else {
+        let Some(mut app) = self.catalog.apps.get(index).cloned() else {
             self.mode = Mode::Normal;
             return;
         };
@@ -788,9 +792,10 @@ impl TuiApp {
         match result {
             Ok(message) => {
                 if app.executable.is_some() {
-                    if let Ok(version) = actions::detect_installed_version(&app) {
+                    if let Ok(version) = actions::detect_installed_version(&mut app) {
                         if let Some(target) = self.catalog.apps.get_mut(index) {
                             target.detected_version = version;
+                            target.installation_method = app.installation_method.clone();
                         }
                     }
                 }
@@ -946,7 +951,7 @@ impl TuiApp {
             .cloned();
         let detail_block = Block::default()
             .borders(Borders::ALL)
-            .title("Details ([/] scroll)");
+            .title("Details (J/K to scroll)");
         frame.render_widget(Clear, details_area);
         frame.render_widget(detail_block, details_area);
         let tabs = details_tab_rects(details_area);
@@ -1035,7 +1040,6 @@ impl TuiApp {
             self.draw_edit_dialog(frame, index);
             return;
         }
-        let area = centered_rect(75, 60, frame.area());
         let (title, instructions, input, controls) = match self.mode.clone() {
             Mode::Add => (
                 "Add application".to_string(),
@@ -1072,6 +1076,13 @@ impl TuiApp {
                 )
             }
         };
+        let area = content_dialog_area(
+            frame.area(),
+            &title,
+            &instructions,
+            input.as_deref(),
+            &controls,
+        );
 
         let block = Block::default().borders(Borders::ALL).title(title);
         let inner = block.inner(area);
@@ -1081,7 +1092,7 @@ impl TuiApp {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Min(3),
+                    Constraint::Min(1),
                     Constraint::Length(3),
                     Constraint::Length(1),
                 ])
@@ -1098,7 +1109,7 @@ impl TuiApp {
         } else {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(3), Constraint::Length(1)])
+                .constraints([Constraint::Min(1), Constraint::Length(1)])
                 .split(inner);
             frame.render_widget(
                 Paragraph::new(instructions).wrap(Wrap { trim: false }),
@@ -1109,7 +1120,15 @@ impl TuiApp {
     }
 
     fn draw_settings_dialog(&mut self, frame: &mut Frame) {
-        let area = centered_rect(70, 40, frame.area());
+        let instructions =
+            "GitHub token (stored in config.toml)\nEmpty input clears the saved token.";
+        let area = content_dialog_area(
+            frame.area(),
+            "Settings",
+            instructions,
+            Some(self.input.as_str()),
+            "Enter save  Esc cancel",
+        );
         let block = Block::default().borders(Borders::ALL).title("Settings");
         let inner = block.inner(area);
         frame.render_widget(Clear, area);
@@ -1123,10 +1142,7 @@ impl TuiApp {
             ])
             .split(inner);
         frame.render_widget(
-            Paragraph::new(
-                "GitHub token (stored in config.toml)\nEmpty input clears the saved token.",
-            )
-            .wrap(Wrap { trim: false }),
+            Paragraph::new(instructions).wrap(Wrap { trim: false }),
             chunks[0],
         );
         let masked = "*".repeat(self.input.chars().count());
@@ -1138,7 +1154,15 @@ impl TuiApp {
     }
 
     fn draw_root_password_dialog(&mut self, frame: &mut Frame, index: usize) {
-        let area = centered_rect(60, 35, frame.area());
+        let name = self.app_name(index);
+        let instructions = format!("Update confirmed. Enter your root password for {name}.");
+        let area = content_dialog_area(
+            frame.area(),
+            "Administrator password",
+            &instructions,
+            Some(self.input.as_str()),
+            "Enter authenticate  Esc cancel",
+        );
         let block = Block::default()
             .borders(Borders::ALL)
             .title("Administrator password");
@@ -1153,11 +1177,7 @@ impl TuiApp {
                 Constraint::Length(1),
             ])
             .split(inner);
-        let name = self.app_name(index);
-        frame.render_widget(
-            Paragraph::new(format!("Enter your root password for {name}.")),
-            chunks[0],
-        );
+        frame.render_widget(Paragraph::new(instructions), chunks[0]);
         let masked = "*".repeat(self.input.chars().count());
         let input = Paragraph::new(format!("> {masked}"))
             .block(Block::default().borders(Borders::ALL).title("Password"))
@@ -1178,13 +1198,6 @@ impl TuiApp {
     }
 
     fn draw_log_dialog(&mut self, frame: &mut Frame) {
-        let area = centered_rect(80, 70, frame.area());
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Update log ([/] scroll)");
-        let inner = block.inner(area);
-        frame.render_widget(Clear, area);
-        frame.render_widget(block, area);
         let path = self
             .selected_index()
             .map(|index| catalog::log_path_for_app(&self.app_name(index)))
@@ -1192,6 +1205,13 @@ impl TuiApp {
         let content = std::fs::read_to_string(&path)
             .unwrap_or_else(|_| "No log entries for this application yet.".to_string());
         let text = format!("{}\n\n{content}", path.display());
+        let area = log_dialog_area(frame.area(), &text);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Update log (j/k to scroll)");
+        let inner = block.inner(area);
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
         frame.render_widget(
             Paragraph::new(text)
                 .wrap(Wrap { trim: false })
@@ -1430,7 +1450,14 @@ impl RichTextTheme for ObtineoTheme {
 }
 
 fn draw_update_progress(frame: &mut Frame, name: &str, progress: actions::UpdateProgress) {
-    let area = centered_rect(60, 35, frame.area());
+    let instructions = format!("{name}\nPlease wait.");
+    let area = content_dialog_area(
+        frame.area(),
+        "Update in progress",
+        &instructions,
+        Some(""),
+        "The result will be shown when installation finishes.",
+    );
     let block = Block::default()
         .borders(Borders::ALL)
         .title("Update in progress");
@@ -1445,7 +1472,7 @@ fn draw_update_progress(frame: &mut Frame, name: &str, progress: actions::Update
             Constraint::Length(1),
         ])
         .split(inner);
-    frame.render_widget(Paragraph::new(format!("{name}\nPlease wait.")), chunks[0]);
+    frame.render_widget(Paragraph::new(instructions), chunks[0]);
     let ratio = progress.ratio().clamp(0.0, 1.0);
     let filled = ((ratio * 10.0).round() as usize).min(10);
     let bar = format!("[{}{}]", "=".repeat(filled), " ".repeat(10 - filled));
@@ -1575,8 +1602,9 @@ fn overview_text(app: &TrackedApp) -> String {
         ""
     };
     format!(
-        "{name}\n{underline}\n\n{description}\n\nurl: {}\nstatus: {status}\ncli: {}\ninstalled: {installed}{override_note}\nlatest: {}\nlatest release date: {}\n\nerror: {}",
+        "{name}\n{underline}\n\n{description}\n\nurl: {}\nstatus: {status}\ninstallation: {}\ncli: {}\ninstalled: {installed}{override_note}\nlatest: {}\nlatest release date: {}\n\nerror: {}",
         app.url,
+        app.installation_method.as_deref().unwrap_or("unknown"),
         app.executable
             .as_deref()
             .map(|executable| format!("{executable} {}", app.version_flag))
@@ -1611,6 +1639,58 @@ fn edit_field_widget(title: &str, value: &str, active: bool) -> Paragraph<'stati
     Paragraph::new(format!("> {value}"))
         .block(Block::default().borders(Borders::ALL).title(title))
         .style(style)
+}
+
+fn wrapped_lines(text: &str, width: usize) -> usize {
+    let width = width.max(1);
+    text.lines()
+        .map(|line| line.chars().count().div_ceil(width).max(1))
+        .sum::<usize>()
+        .max(1)
+}
+
+fn content_dialog_area(
+    terminal_area: Rect,
+    title: &str,
+    body: &str,
+    input: Option<&str>,
+    controls: &str,
+) -> Rect {
+    let body_width = body
+        .lines()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    let input_width = input.map(|value| value.chars().count() + 2).unwrap_or(0);
+    let content_width = title
+        .chars()
+        .count()
+        .max(body_width)
+        .max(input_width)
+        .max(controls.chars().count())
+        + 4;
+    let width = ((content_width.max(30).min(terminal_area.width as usize)) as u16).max(1);
+    let inner_width = width.saturating_sub(2).max(1) as usize;
+    let body_lines = wrapped_lines(body, inner_width) as u16;
+    let height = body_lines + if input.is_some() { 6 } else { 3 };
+    let height = height.min(terminal_area.height).max(1);
+    centered_size(terminal_area, width, height)
+}
+
+fn log_dialog_area(terminal_area: Rect, text: &str) -> Rect {
+    let maximum = centered_rect(80, 70, terminal_area);
+    let content_width = text
+        .lines()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 4;
+    let width = content_width.max(30).min(maximum.width as usize).max(1) as u16;
+    let inner_width = width.saturating_sub(2).max(1) as usize;
+    let height = (wrapped_lines(text, inner_width) as u16 + 3)
+        .min(maximum.height)
+        .max(1);
+    centered_size(terminal_area, width, height)
 }
 
 fn centered_size(area: Rect, width: u16, height: u16) -> Rect {
@@ -1701,6 +1781,7 @@ mod tests {
         tracked.latest_release_date = Some("2026-11-16T00:00:00Z".to_string());
         tracked.release_notes = Some("Fixed bugs and improved performance.".to_string());
         tracked.project_description = Some("A friendly command line shell.".to_string());
+        tracked.installation_method = Some("Homebrew".to_string());
         catalog.apps.push(tracked);
         let mut app = TuiApp {
             catalog,
@@ -1739,12 +1820,15 @@ mod tests {
         assert!(content.contains("url: https://github.com/fish-shell/fish-shell"));
         assert!(content.contains("status: "));
         assert!(content.contains("enabled"));
+        assert!(content.contains("installation: Homebrew"));
         assert!(content.contains("installed: 3.6.0"));
         assert!(content.contains("latest release date: 2026-11-16"));
         assert!(!content.contains("Detected:"));
         assert!(!content.contains("Override:"));
         assert!(content.contains("[overview]"));
         assert!(content.contains("[release notes]"));
+        assert!(content.contains("Details (J/K to scroll)"));
+        assert!(!content.contains("[/]"));
         assert!(content.contains("•"));
         assert!(!content.contains("Fixed bugs"));
 
@@ -1967,6 +2051,7 @@ mod tests {
             "Native macOS menu-bar app showing live charging watts, charger wattage, time-to-full, and battery % next to the battery icon."
                 .to_string(),
         );
+        app.installation_method = Some("Homebrew".to_string());
         let text = overview_text(&app);
         assert!(text.starts_with("BatteryWatts\n------------\n\nNative macOS menu-bar app"));
         assert!(text.contains("url: https://github.com/umair-akhtar/BatteryWatts"));
@@ -2111,6 +2196,60 @@ mod tests {
     }
 
     #[test]
+    fn simple_dialogs_are_content_sized() {
+        let terminal = Rect::new(0, 0, 100, 30);
+        for (title, body, input, controls) in [
+            ("Confirm update", "Update repo?", None, "y yes  n/Esc no"),
+            (
+                "Delete application",
+                "Delete repo from Obtineo?",
+                None,
+                "y yes  n/Esc no",
+            ),
+            (
+                "Disable application",
+                "Disable repo?",
+                None,
+                "y yes  n/Esc no",
+            ),
+            (
+                "Add application",
+                ADD_USAGE,
+                Some(""),
+                "Enter save  Esc cancel",
+            ),
+            (
+                "Settings",
+                "GitHub token settings",
+                Some("secret"),
+                "Enter save  Esc cancel",
+            ),
+            (
+                "Administrator password",
+                "Update confirmed. Enter password.",
+                Some(""),
+                "Enter authenticate  Esc cancel",
+            ),
+            (
+                "Update in progress",
+                "repo\nPlease wait.",
+                Some(""),
+                "The result will be shown when installation finishes.",
+            ),
+        ] {
+            let area = content_dialog_area(terminal, title, body, input, controls);
+            assert!(area.height <= 8, "{title} was too tall: {area:?}");
+            assert!(
+                area.width < terminal.width,
+                "{title} was too wide: {area:?}"
+            );
+        }
+        let log = log_dialog_area(terminal, "short log");
+        assert!(log.height <= 6);
+        assert!(log.width < terminal.width);
+    }
+
+    #[test]
     fn update_confirmation_enters_progress_mode() {
         let mut catalog = Catalog::default();
         catalog
@@ -2138,6 +2277,11 @@ mod tests {
         };
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Updating(0)));
+        assert!(app
+            .status
+            .as_deref()
+            .is_some_and(|status| status.contains("Update confirmed")));
+        assert!(app.update_progress.is_some());
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.update_cancel.load(Ordering::SeqCst));
     }

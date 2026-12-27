@@ -10,7 +10,236 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub fn detect_installed_version(app: &TrackedApp) -> Result<Option<String>, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageManager {
+    Homebrew,
+    Apt,
+    Apk,
+    Mise,
+    Asdf,
+    Pacman,
+    Dnf,
+    Nix,
+    Winget,
+    Choco,
+}
+
+impl PackageManager {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Homebrew => "Homebrew",
+            Self::Apt => "apt",
+            Self::Apk => "apk",
+            Self::Mise => "mise",
+            Self::Asdf => "asdf",
+            Self::Pacman => "pacman",
+            Self::Dnf => "dnf",
+            Self::Nix => "nix",
+            Self::Winget => "winget",
+            Self::Choco => "choco",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PackageInstallation {
+    manager: PackageManager,
+    name: String,
+    version: Option<String>,
+}
+
+fn package_names(app: &TrackedApp) -> Vec<String> {
+    let repository = app
+        .url
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(".git");
+    let mut names = Vec::new();
+    let mut push = |value: &str| {
+        let value = value.trim();
+        if value.is_empty() {
+            return;
+        }
+        if !names.iter().any(|existing| existing == value) {
+            names.push(value.to_string());
+        }
+        let lowercase = value.to_lowercase();
+        if lowercase != value && !names.contains(&lowercase) {
+            names.push(lowercase);
+        }
+    };
+    push(app.executable.as_deref().unwrap_or_default());
+    push(&app.name);
+    push(repository);
+    names
+}
+
+fn package_args(prefix: &[&str], name: &str, suffix: &[&str]) -> Vec<String> {
+    prefix
+        .iter()
+        .map(|value| value.to_string())
+        .chain(std::iter::once(name.to_string()))
+        .chain(suffix.iter().map(|value| value.to_string()))
+        .collect()
+}
+
+fn package_detect_commands(
+    manager: PackageManager,
+    name: &str,
+) -> Vec<(&'static str, Vec<String>)> {
+    match manager {
+        PackageManager::Homebrew => vec![
+            ("brew", package_args(&["list", "--versions"], name, &[])),
+            (
+                "brew",
+                package_args(&["list", "--cask", "--versions"], name, &[]),
+            ),
+        ],
+        PackageManager::Apt => vec![(
+            "dpkg-query",
+            package_args(&["-W", "-f=${Version}"], name, &[]),
+        )],
+        PackageManager::Apk => vec![("apk", package_args(&["info", "-v"], name, &[]))],
+        PackageManager::Mise => vec![(
+            "mise",
+            package_args(&["ls", "--installed", "--no-header"], name, &[]),
+        )],
+        PackageManager::Asdf => vec![("asdf", package_args(&["list"], name, &[]))],
+        PackageManager::Pacman => vec![("pacman", package_args(&["-Q"], name, &[]))],
+        PackageManager::Dnf => vec![("dnf", package_args(&["list", "--installed"], name, &[]))],
+        PackageManager::Nix => vec![("nix-env", package_args(&["-q"], name, &[]))],
+        PackageManager::Winget => vec![(
+            "winget",
+            package_args(&["list", "--id"], name, &["--exact"]),
+        )],
+        PackageManager::Choco => vec![(
+            "choco",
+            package_args(&["list", "--local-only", "--exact"], name, &[]),
+        )],
+    }
+}
+
+fn detect_package_installation(app: &TrackedApp) -> Option<PackageInstallation> {
+    let managers = [
+        PackageManager::Homebrew,
+        PackageManager::Apt,
+        PackageManager::Apk,
+        PackageManager::Mise,
+        PackageManager::Asdf,
+        PackageManager::Pacman,
+        PackageManager::Dnf,
+        PackageManager::Nix,
+        PackageManager::Winget,
+        PackageManager::Choco,
+    ];
+    for name in package_names(app) {
+        for manager in managers {
+            for (program, args) in package_detect_commands(manager, &name) {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let Ok(output) = run_command(program, &args, false) else {
+                    continue;
+                };
+                if !output.status.success() {
+                    continue;
+                }
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if stdout.trim().is_empty()
+                    || stdout
+                        .to_lowercase()
+                        .contains("no applicable installers found")
+                {
+                    continue;
+                }
+                return Some(PackageInstallation {
+                    manager,
+                    name,
+                    version: parse_package_version(&output),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn parse_package_version(output: &Output) -> Option<String> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_version_output(&stdout).or_else(|| {
+        stdout.lines().rev().find_map(|line| {
+            let value = line.split_whitespace().last()?;
+            let value = value.trim_matches(|character: char| {
+                !character.is_ascii_alphanumeric() && !"-_.+".contains(character)
+            });
+            (value.chars().any(|character| character.is_ascii_digit())).then(|| value.to_string())
+        })
+    })
+}
+
+fn package_update_command(
+    manager: PackageManager,
+    name: &str,
+) -> (&'static str, Vec<String>, bool) {
+    match manager {
+        PackageManager::Homebrew => ("brew", package_args(&["upgrade"], name, &[]), false),
+        PackageManager::Apt => (
+            "apt-get",
+            package_args(&["install", "--only-upgrade", "-y"], name, &[]),
+            true,
+        ),
+        PackageManager::Apk => ("apk", package_args(&["add", "--upgrade"], name, &[]), true),
+        PackageManager::Mise => ("mise", package_args(&["upgrade"], name, &[]), false),
+        PackageManager::Asdf => ("asdf", package_args(&["install"], name, &["latest"]), false),
+        PackageManager::Pacman => (
+            "pacman",
+            package_args(&["-S", "--noconfirm"], name, &[]),
+            true,
+        ),
+        PackageManager::Dnf => ("dnf", package_args(&["upgrade", "-y"], name, &[]), true),
+        PackageManager::Nix => ("nix-env", package_args(&["-u"], name, &[]), false),
+        PackageManager::Winget => (
+            "winget",
+            package_args(&["upgrade", "--id"], name, &["--exact", "--silent"]),
+            false,
+        ),
+        PackageManager::Choco => ("choco", package_args(&["upgrade"], name, &["-y"]), false),
+    }
+}
+
+fn update_with_package_manager<F>(
+    installation: &PackageInstallation,
+    on_progress: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(UpdateProgress),
+{
+    let (program, args, privileged) =
+        package_update_command(installation.manager, &installation.name);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    on_progress(UpdateProgress::Installing);
+    if privileged {
+        run_privileged(program, &args)?;
+    } else {
+        run_command(program, &args, true)?;
+    }
+    on_progress(UpdateProgress::Verifying);
+    Ok(format!(
+        "Updated {} with {}.",
+        installation.name,
+        installation.manager.label()
+    ))
+}
+
+pub fn detect_installed_version(app: &mut TrackedApp) -> Result<Option<String>, String> {
+    if let Some(installation) = detect_package_installation(app) {
+        app.installation_method = Some(installation.manager.label().to_string());
+        if let Some(version) = installation.version {
+            return Ok(Some(version));
+        }
+    } else {
+        app.installation_method = Some("GitHub release asset".to_string());
+    }
+
     #[cfg(target_os = "macos")]
     if app.is_macos_app() {
         if let Some(version) = detect_macos_app_version(app) {
@@ -302,6 +531,28 @@ where
     result
 }
 
+pub fn update_requires_root(app: &TrackedApp) -> bool {
+    if let Some(method) = app.installation_method.as_deref() {
+        if matches!(method, "apt" | "apk" | "pacman" | "dnf") {
+            return true;
+        }
+        if matches!(
+            method,
+            "Homebrew" | "mise" | "asdf" | "nix" | "winget" | "choco"
+        ) {
+            return false;
+        }
+    }
+    app.asset_name.as_deref().is_some_and(|asset| {
+        let asset = asset.to_ascii_lowercase();
+        asset.ends_with(".pkg")
+            || asset.ends_with(".dmg")
+            || asset.ends_with(".deb")
+            || asset.ends_with(".rpm")
+            || asset.ends_with(".app.zip")
+    })
+}
+
 fn perform_update_inner_with_progress<F>(
     app: &TrackedApp,
     on_progress: &mut F,
@@ -309,6 +560,10 @@ fn perform_update_inner_with_progress<F>(
 where
     F: FnMut(UpdateProgress),
 {
+    if let Some(installation) = detect_package_installation(app) {
+        return update_with_package_manager(&installation, on_progress);
+    }
+
     let url = app
         .asset_url
         .as_deref()
@@ -1011,6 +1266,142 @@ mod tests {
     fn normalizes_installed_app_names() {
         assert_eq!(normalize_app_name(" Joplin "), "joplin");
         assert_eq!(normalize_app_name("Joplin.app"), "joplinapp");
+    }
+
+    fn assert_update_command(
+        manager: PackageManager,
+        expected_program: &str,
+        expected_args: &[&str],
+        expected_privileged: bool,
+    ) {
+        let (program, args, privileged) = package_update_command(manager, "fish");
+        assert_eq!(program, expected_program);
+        assert_eq!(
+            args,
+            expected_args
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(privileged, expected_privileged);
+    }
+
+    #[test]
+    fn package_managers_use_native_update_commands() {
+        assert_update_command(
+            PackageManager::Homebrew,
+            "brew",
+            &["upgrade", "fish"],
+            false,
+        );
+        assert_update_command(
+            PackageManager::Apt,
+            "apt-get",
+            &["install", "--only-upgrade", "-y", "fish"],
+            true,
+        );
+        assert_update_command(
+            PackageManager::Apk,
+            "apk",
+            &["add", "--upgrade", "fish"],
+            true,
+        );
+        assert_update_command(PackageManager::Mise, "mise", &["upgrade", "fish"], false);
+        assert_update_command(
+            PackageManager::Asdf,
+            "asdf",
+            &["install", "fish", "latest"],
+            false,
+        );
+        assert_update_command(
+            PackageManager::Pacman,
+            "pacman",
+            &["-S", "--noconfirm", "fish"],
+            true,
+        );
+        assert_update_command(PackageManager::Dnf, "dnf", &["upgrade", "-y", "fish"], true);
+        assert_update_command(PackageManager::Nix, "nix-env", &["-u", "fish"], false);
+        assert_update_command(
+            PackageManager::Winget,
+            "winget",
+            &["upgrade", "--id", "fish", "--exact", "--silent"],
+            false,
+        );
+        assert_update_command(
+            PackageManager::Choco,
+            "choco",
+            &["upgrade", "fish", "-y"],
+            false,
+        );
+    }
+
+    #[test]
+    fn package_detection_covers_homebrew_cask_and_version_managers() {
+        let homebrew = package_detect_commands(PackageManager::Homebrew, "joplin");
+        assert_eq!(homebrew.len(), 2);
+        assert!(homebrew.iter().any(|(_, args)| {
+            args == &[
+                "list".to_string(),
+                "--cask".to_string(),
+                "--versions".to_string(),
+                "joplin".to_string(),
+            ]
+        }));
+        assert_eq!(
+            package_detect_commands(PackageManager::Apt, "fish")[0].0,
+            "dpkg-query"
+        );
+        assert_eq!(
+            package_detect_commands(PackageManager::Apk, "fish")[0].0,
+            "apk"
+        );
+        assert_eq!(
+            package_detect_commands(PackageManager::Mise, "fish")[0].1,
+            ["ls", "--installed", "--no-header", "fish"]
+        );
+        assert_eq!(
+            package_detect_commands(PackageManager::Asdf, "fish")[0].1,
+            ["list", "fish"]
+        );
+    }
+
+    #[test]
+    fn package_names_include_executable_repository_and_lowercase_variants() {
+        let mut app = TrackedApp::new(
+            "Fish-Shell".to_string(),
+            "https://github.com/fish-shell/fish-shell".to_string(),
+            None,
+        );
+        app.executable = Some("fish".to_string());
+        let names = package_names(&app);
+        assert!(names.contains(&"fish".to_string()));
+        assert!(names.contains(&"Fish-Shell".to_string()));
+        assert!(names.contains(&"fish-shell".to_string()));
+    }
+
+    #[test]
+    fn root_requirement_uses_detected_package_manager() {
+        let mut app = TrackedApp::new(
+            "repo".to_string(),
+            "https://github.com/owner/repo".to_string(),
+            None,
+        );
+        for method in ["apt", "apk", "pacman", "dnf"] {
+            app.installation_method = Some(method.to_string());
+            assert!(update_requires_root(&app), "{method} should require root");
+        }
+        for method in ["Homebrew", "mise", "asdf", "GitHub release asset"] {
+            app.installation_method = Some(method.to_string());
+            assert!(
+                !update_requires_root(&app),
+                "{method} should not require root"
+            );
+        }
+        app.installation_method = Some("GitHub release asset".to_string());
+        app.asset_name = Some("repo.deb".to_string());
+        assert!(update_requires_root(&app));
+        app.asset_name = Some("repo.tar.gz".to_string());
+        assert!(!update_requires_root(&app));
     }
 
     #[test]

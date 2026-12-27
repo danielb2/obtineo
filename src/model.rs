@@ -26,6 +26,8 @@ pub struct TrackedApp {
     #[serde(default)]
     pub detected_version: Option<String>,
     #[serde(default)]
+    pub installation_method: Option<String>,
+    #[serde(default)]
     pub release_notes: Option<String>,
     #[serde(default)]
     pub project_description: Option<String>,
@@ -49,6 +51,7 @@ impl TrackedApp {
             version_flag: default_version_flag(),
             installed_version,
             detected_version: None,
+            installation_method: None,
             release_notes: None,
             project_description: None,
             disabled: false,
