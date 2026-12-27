@@ -210,6 +210,7 @@ mod tests {
         let path = directory.join("config.toml");
         let mut catalog = Catalog::default();
         catalog.github_token = Some("test-github-token".to_string());
+        catalog.left_panel_percent = Some(35);
         catalog.apps.push(TrackedApp::new(
             "tmux".to_string(),
             "https://github.com/tmux/tmux".to_string(),
@@ -218,12 +219,14 @@ mod tests {
         save_to(&catalog, &path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("url = \"https://github.com/tmux/tmux\""));
+        assert!(text.contains("left_panel_percent = 35"));
         assert!(!text.contains("[apps.source]"));
         assert!(!text.contains("type = \"repository\""));
         let loaded = load_from(&path).unwrap();
         assert_eq!(loaded.apps.len(), 1);
         assert_eq!(loaded.apps[0].name, "tmux");
         assert_eq!(loaded.github_token.as_deref(), Some("test-github-token"));
+        assert_eq!(loaded.left_panel_percent, Some(35));
         fs::remove_dir_all(directory).ok();
     }
 

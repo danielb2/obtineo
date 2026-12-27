@@ -189,12 +189,32 @@ impl TuiApp {
         }
     }
 
+    fn resize_panels_from_mouse(&mut self, terminal_area: Rect, column: u16) {
+        let (_, list_area, details_area, _) =
+            dashboard_layout(terminal_area, self.left_panel_percent());
+        self.catalog.left_panel_percent =
+            Some(panel_percent_from_mouse(list_area, details_area, column));
+        if let Err(error) = self.save_catalog() {
+            self.status = Some(error);
+        }
+    }
+
     fn handle_mouse(&mut self, mouse: MouseEvent, terminal_area: Rect) {
-        let (_, list_area, details_area, _) = dashboard_layout(terminal_area);
+        let (_, list_area, details_area, _) =
+            dashboard_layout(terminal_area, self.left_panel_percent());
         // Crossterm has already normalized mouse coordinates to zero-based values.
         let column = mouse.column;
         let row = mouse.row;
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left)
+                if matches!(&self.mode, Mode::Normal)
+                    && near_panel_divider(list_area, column, row) =>
+            {
+                self.resize_panels_from_mouse(terminal_area, column);
+            }
+            MouseEventKind::Drag(MouseButton::Left) if matches!(&self.mode, Mode::Normal) => {
+                self.resize_panels_from_mouse(terminal_area, column);
+            }
             MouseEventKind::Down(MouseButton::Left) if matches!(&self.mode, Mode::EditApp(_)) => {
                 let edit_index = match self.mode.clone() {
                     Mode::EditApp(index) => index,
@@ -308,7 +328,7 @@ impl TuiApp {
             KeyCode::Char('r') => self.check_all(),
             KeyCode::Char('u') => {
                 if let Some(index) = self.selected_index() {
-                    self.mode = Mode::ConfirmUpdate(index);
+                    self.request_update(index);
                 }
             }
             _ => {}
@@ -422,6 +442,18 @@ impl TuiApp {
         match key.code {
             KeyCode::Char('y') => {
                 let name = self.app_name(index);
+                if let Some(app) = self.catalog.apps.get(index).cloned() {
+                    if app.disabled {
+                        self.mode = Mode::Normal;
+                        self.start_update(index);
+                        return;
+                    }
+                    if let Err(message) = update_readiness(&app) {
+                        self.mode = Mode::Normal;
+                        self.status = Some(message);
+                        return;
+                    }
+                }
                 let requires_root = self
                     .catalog
                     .apps
@@ -717,6 +749,22 @@ impl TuiApp {
         self.start_check(indices);
     }
 
+    fn request_update(&mut self, index: usize) {
+        let Some(app) = self.catalog.apps.get(index).cloned() else {
+            return;
+        };
+        if app.disabled {
+            self.start_update(index);
+            return;
+        }
+        if let Err(message) = update_readiness(&app) {
+            self.mode = Mode::Normal;
+            self.status = Some(message);
+            return;
+        }
+        self.mode = Mode::ConfirmUpdate(index);
+    }
+
     fn start_update(&mut self, index: usize) {
         let Some(app) = self.catalog.apps.get(index).cloned() else {
             self.mode = Mode::Normal;
@@ -831,6 +879,10 @@ impl TuiApp {
         }
     }
 
+    fn left_panel_percent(&self) -> u16 {
+        self.catalog.left_panel_percent.unwrap_or(40).clamp(20, 80)
+    }
+
     fn sorted_app_indices(&self) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..self.catalog.apps.len()).collect();
         indices.sort_by(|left, right| {
@@ -899,7 +951,8 @@ impl TuiApp {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
-        let (header_area, list_area, details_area, footer_area) = dashboard_layout(frame.area());
+        let (header_area, list_area, details_area, footer_area) =
+            dashboard_layout(frame.area(), self.left_panel_percent());
 
         let update_count = self
             .catalog
@@ -944,6 +997,18 @@ impl TuiApp {
             )
             .highlight_symbol("> ");
         frame.render_stateful_widget(list, list_area, &mut list_state);
+        let divider_area = Rect::new(
+            list_area.x.saturating_add(list_area.width),
+            list_area.y,
+            1,
+            list_area.height,
+        );
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::LEFT)
+                .style(Style::default().fg(Color::DarkGray)),
+            divider_area,
+        );
 
         let selected_app = sorted_indices
             .get(self.selected)
@@ -1332,7 +1397,7 @@ impl TuiApp {
     }
 }
 
-fn dashboard_layout(area: Rect) -> (Rect, Rect, Rect, Rect) {
+fn dashboard_layout(area: Rect, left_percent: u16) -> (Rect, Rect, Rect, Rect) {
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1343,9 +1408,36 @@ fn dashboard_layout(area: Rect) -> (Rect, Rect, Rect, Rect) {
         .split(area);
     let body = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .constraints([
+            Constraint::Percentage(left_percent),
+            Constraint::Length(1),
+            Constraint::Percentage(100 - left_percent),
+        ])
         .split(vertical[1]);
-    (vertical[0], body[0], body[1], vertical[2])
+    (vertical[0], body[0], body[2], vertical[2])
+}
+
+fn near_panel_divider(list_area: Rect, column: u16, row: u16) -> bool {
+    let divider_x = list_area.x.saturating_add(list_area.width);
+    let divider = Rect::new(
+        divider_x.saturating_sub(1),
+        list_area.y,
+        3,
+        list_area.height,
+    );
+    rect_contains(divider, column, row)
+}
+
+fn panel_percent_from_mouse(list_area: Rect, details_area: Rect, column: u16) -> u16 {
+    let body_width = list_area
+        .width
+        .saturating_add(1)
+        .saturating_add(details_area.width);
+    if body_width == 0 {
+        return 40;
+    }
+    let offset = column.saturating_sub(list_area.x) as u32;
+    ((offset * 100 / body_width as u32).clamp(20, 80)) as u16
 }
 
 fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
@@ -1555,6 +1647,70 @@ fn versions_match(installed: &str, latest: &str) -> bool {
         return false;
     }
     !is_newer(installed, latest) && !is_newer(latest, installed)
+}
+
+fn update_readiness(app: &TrackedApp) -> Result<(), String> {
+    let Some(latest) = app.latest_version.as_deref() else {
+        return Ok(());
+    };
+    let package_manager = app
+        .installation_method
+        .as_deref()
+        .is_some_and(|method| method != "GitHub release asset" && method != "unknown");
+    let installed = if package_manager {
+        app.detected_version
+            .as_deref()
+            .or_else(|| app.effective_installed_version())
+    } else {
+        app.effective_installed_version()
+    };
+    let (Some(installed), Some(latest)) = (installed, Some(latest)) else {
+        return Ok(());
+    };
+    if installed == latest
+        || (!installed
+            .chars()
+            .any(|character| character.is_ascii_digit())
+            && !latest.chars().any(|character| character.is_ascii_digit()))
+    {
+        if installed == latest {
+            return Err(format!(
+                "{} is already up to date (installed {}, latest {}).",
+                app.name, installed, latest
+            ));
+        }
+        return Ok(());
+    }
+    if !installed
+        .chars()
+        .any(|character| character.is_ascii_digit())
+        || !latest.chars().any(|character| character.is_ascii_digit())
+    {
+        return Ok(());
+    }
+    if versions_match(installed, latest) {
+        return Err(format!(
+            "{} is already up to date (installed {}, latest {}).",
+            app.name, installed, latest
+        ));
+    }
+    if is_newer(installed, latest) {
+        return Err(format!(
+            "{} is newer than the latest GitHub release ({} > {}).",
+            app.name, installed, latest
+        ));
+    }
+    if package_manager {
+        return Err(format!(
+            "{} has {}, but GitHub latest is {}. The package manager may not have caught up yet.",
+            app.installation_method
+                .as_deref()
+                .unwrap_or("package manager"),
+            installed,
+            latest
+        ));
+    }
+    Ok(())
 }
 
 fn version_style(app: &TrackedApp) -> Style {
@@ -2175,6 +2331,34 @@ mod tests {
     }
 
     #[test]
+    fn update_readiness_explains_current_and_lagging_versions() {
+        let mut app = TrackedApp::new(
+            "repo".to_string(),
+            "https://github.com/owner/repo".to_string(),
+            Some("1.0".to_string()),
+        );
+        app.latest_version = Some("2.0".to_string());
+        app.installation_method = Some("Homebrew".to_string());
+        app.detected_version = Some("1.0".to_string());
+        let error = update_readiness(&app).unwrap_err();
+        assert!(error.contains("Homebrew has 1.0"));
+        assert!(error.contains("may not have caught up"));
+
+        app.detected_version = Some("v2.0".to_string());
+        let error = update_readiness(&app).unwrap_err();
+        assert!(error.contains("already up to date"));
+
+        app.installation_method = Some("GitHub release asset".to_string());
+        app.detected_version = Some("1.0".to_string());
+        assert!(update_readiness(&app).is_ok());
+
+        app.installed_version = Some("3.0".to_string());
+        app.detected_version = Some("3.0".to_string());
+        let error = update_readiness(&app).unwrap_err();
+        assert!(error.contains("newer than the latest GitHub release"));
+    }
+
+    #[test]
     fn version_colors_distinguish_updates_mismatches_and_disabled_apps() {
         let mut app = TrackedApp::new(
             "repo".to_string(),
@@ -2284,6 +2468,16 @@ mod tests {
         assert!(app.update_progress.is_some());
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.update_cancel.load(Ordering::SeqCst));
+
+        app.catalog.apps[0].latest_version = Some("1.0".to_string());
+        app.catalog.apps[0].detected_version = Some("1.0".to_string());
+        app.catalog.apps[0].installation_method = Some("GitHub release asset".to_string());
+        app.request_update(0);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app
+            .status
+            .as_deref()
+            .is_some_and(|status| status.contains("already up to date")));
     }
 
     #[test]
@@ -2359,8 +2553,41 @@ mod tests {
     }
 
     #[test]
+    fn panels_default_to_smaller_left_and_compute_drag_ratio() {
+        let app = TuiApp {
+            catalog: Catalog::default(),
+            selected: 0,
+            mode: Mode::Normal,
+            input: String::new(),
+            override_input: String::new(),
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
+            detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
+            log_scroll: 0,
+            status: None,
+            should_quit: false,
+            update_receiver: None,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_progress: None,
+            check_receiver: None,
+            update_password: None,
+        };
+        assert_eq!(app.left_panel_percent(), 40);
+        let (_, list_area, details_area, _) =
+            dashboard_layout(Rect::new(0, 0, 100, 30), app.left_panel_percent());
+        assert!((39..=40).contains(&list_area.width));
+        assert!(details_area.width > list_area.width);
+        assert_eq!(panel_percent_from_mouse(list_area, details_area, 60), 60);
+        assert_eq!(panel_percent_from_mouse(list_area, details_area, 0), 20);
+        assert_eq!(panel_percent_from_mouse(list_area, details_area, 99), 80);
+    }
+
+    #[test]
     fn vim_and_arrow_keys_navigate_apps() {
         let mut catalog = Catalog::default();
+        catalog.left_panel_percent = Some(55);
         catalog
             .apps
             .push(parse_add_input("https://github.com/owner/one").unwrap());
@@ -2418,6 +2645,16 @@ mod tests {
             terminal_area,
         );
         assert_eq!(app.selected, 1);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 3,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert_eq!(app.catalog.left_panel_percent, Some(55));
         app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),

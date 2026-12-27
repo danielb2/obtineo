@@ -111,6 +111,8 @@ are reused from the cache instead of being downloaded again. Supported handlers
 include macOS DMG/PKG/app
 archives, Windows MSI/EXE installers, Linux DEB/RPM/AppImage packages, and
 binary archives. The result is shown in the interface and appended to the log.
+Before updating, Obtineo explains when an app is already current or when a
+package manager is behind the latest GitHub release.
 
 ## XDG storage
 

@@ -94,6 +94,8 @@ impl TrackedApp {
 pub struct Catalog {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_panel_percent: Option<u16>,
     #[serde(default)]
     pub apps: Vec<TrackedApp>,
 }
