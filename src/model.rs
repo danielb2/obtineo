@@ -7,7 +7,7 @@ pub const ADD_USAGE: &str =
     "Usage: <github-url>  or  github <github-url> [executable] [version-flag]";
 
 pub fn default_version_flag() -> String {
-    "-v".to_string()
+    "--version".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(tmux.version_flag, "-V");
 
         let default_flag = parse_add_input("github https://github.com/owner/repo myapp").unwrap();
-        assert_eq!(default_flag.version_flag, "-v");
+        assert_eq!(default_flag.version_flag, "--version");
     }
 
     #[test]
@@ -243,7 +243,7 @@ mod tests {
 
         let other = parse_add_input("https://github.com/owner/repository").unwrap();
         assert_eq!(other.executable.as_deref(), Some("repository"));
-        assert_eq!(other.version_flag, "-v");
+        assert_eq!(other.version_flag, "--version");
     }
 
     #[test]

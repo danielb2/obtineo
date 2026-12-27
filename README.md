@@ -66,7 +66,7 @@ github <github-url> [executable] [version-flag]
 
 Known conventions are inferred from the repository URL. Fish uses `fish
 --version`, and Tmux uses `tmux -V`. Other repositories default to the
-repository name as the executable and `-v` as the version flag. Press `e` to
+repository name as the executable and `--version` as the version flag. Press `e` to
 override these settings later.
 
 The edit dialog has separate repository URL, executable, version-flag, and

@@ -507,7 +507,7 @@ impl TuiApp {
                 replacement.executable = (!executable.is_empty()).then_some(executable);
                 let version_flag = self.edit_version_flag_input.trim().to_string();
                 replacement.version_flag = if version_flag.is_empty() {
-                    "-v".to_string()
+                    "--version".to_string()
                 } else {
                     version_flag
                 };
@@ -903,7 +903,8 @@ impl TuiApp {
             .filter(|app| app.update_available())
             .count();
         let header = Paragraph::new(format!(
-            "Obtineo  |  {} tracked  |  {update_count} updates available",
+            "Obtineo v{}  |  {} tracked  |  {update_count} updates available",
+            env!("CARGO_PKG_VERSION"),
             self.catalog.apps.len()
         ))
         .style(Style::default().fg(Color::Cyan))
@@ -1732,6 +1733,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
+        assert!(content.contains(&format!("Obtineo v{}", env!("CARGO_PKG_VERSION"))));
         assert!(content.contains("----------"));
         assert!(content.contains("A friendly command line shell."));
         assert!(content.contains("url: https://github.com/fish-shell/fish-shell"));

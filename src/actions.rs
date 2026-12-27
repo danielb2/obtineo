@@ -21,7 +21,7 @@ pub fn detect_installed_version(app: &TrackedApp) -> Result<Option<String>, Stri
     let mut command_error = None;
     if let Some(executable) = app.executable.as_deref() {
         let version_flag = if app.version_flag.is_empty() {
-            "-v"
+            "--version"
         } else {
             app.version_flag.as_str()
         };
