@@ -222,38 +222,44 @@ pub fn log_path_for_app(app_name: &str) -> PathBuf {
     data_dir().join("logs").join(directory).join("install.log")
 }
 
-pub fn load() -> Result<Catalog, String> {
-    let settings_path = config_path();
-    let data_path = catalog_path();
+fn load_from_paths(
+    settings_path: &Path,
+    data_path: &Path,
+    legacy_path: &Path,
+) -> Result<Catalog, String> {
     if data_path.exists() {
-        let config = read_projection::<ConfigFile>(&settings_path)?;
-        let mut data = read_projection::<AppData>(&data_path)?;
-        let legacy = load_from(&settings_path)?;
+        let config = read_projection::<ConfigFile>(settings_path)?;
+        let mut data = read_projection::<AppData>(data_path)?;
+        let legacy = load_from(settings_path)?;
         for app in legacy.apps {
             if !data.apps.iter().any(|existing| existing.id == app.id) {
                 data.apps.push(app);
             }
         }
         let merged = merge_storage(config, data);
-        save(&merged)?;
+        save_app_data(data_path, &app_data_from_catalog(&merged))?;
+        save_config(settings_path, &config_from_catalog(&merged))?;
         return Ok(merged);
     }
 
     if settings_path.exists() {
-        let legacy = load_from(&settings_path)?;
-        save_app_data(&data_path, &app_data_from_catalog(&legacy))?;
-        save_config(&settings_path, &config_from_catalog(&legacy))?;
+        let legacy = load_from(settings_path)?;
+        save_app_data(data_path, &app_data_from_catalog(&legacy))?;
+        save_config(settings_path, &config_from_catalog(&legacy))?;
         return Ok(legacy);
     }
 
-    let legacy_path = legacy_catalog_path();
     if legacy_path.exists() {
-        let legacy = load_from(&legacy_path)?;
-        save_app_data(&data_path, &app_data_from_catalog(&legacy))?;
-        save_config(&settings_path, &config_from_catalog(&legacy))?;
+        let legacy = load_from(legacy_path)?;
+        save_app_data(data_path, &app_data_from_catalog(&legacy))?;
+        save_config(settings_path, &config_from_catalog(&legacy))?;
         return Ok(legacy);
     }
     Ok(Catalog::default())
+}
+
+pub fn load() -> Result<Catalog, String> {
+    load_from_paths(&config_path(), &catalog_path(), &legacy_catalog_path())
 }
 
 pub fn load_from(path: &Path) -> Result<Catalog, String> {
@@ -453,6 +459,19 @@ mod tests {
         assert_eq!(merged.apps.len(), 1);
         assert_eq!(
             merged.apps[0].release_notes.as_deref(),
+            Some("Release notes")
+        );
+
+        let loaded = load_from_paths(
+            &config_path,
+            &metadata_path,
+            &directory.join("catalog.json"),
+        )
+        .unwrap();
+        assert_eq!(loaded.apps.len(), 1);
+        assert_eq!(loaded.apps[0].latest_version.as_deref(), Some("4.10.0"));
+        assert_eq!(
+            loaded.apps[0].release_notes.as_deref(),
             Some("Release notes")
         );
         fs::remove_dir_all(directory).ok();

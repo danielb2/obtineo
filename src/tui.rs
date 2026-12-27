@@ -652,6 +652,7 @@ impl TuiApp {
                     };
                     let result = checker::check_app(&app, github_token.as_deref());
                     if let Ok(check) = &result {
+                        app.latest_version = Some(check.latest_version.clone());
                         app.asset_url = check.asset_url.clone();
                         app.asset_name = check.asset_name.clone();
                     }

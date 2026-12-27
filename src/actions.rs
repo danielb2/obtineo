@@ -1,5 +1,5 @@
 use crate::catalog;
-use crate::model::TrackedApp;
+use crate::model::{is_newer, TrackedApp};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::fs::{self, File};
@@ -104,10 +104,7 @@ fn package_detect_commands(
             package_args(&["-W", "-f=${Version}"], name, &[]),
         )],
         PackageManager::Apk => vec![("apk", package_args(&["info", "-v"], name, &[]))],
-        PackageManager::Mise => vec![(
-            "mise",
-            package_args(&["ls", "--installed", "--no-header"], name, &[]),
-        )],
+        PackageManager::Mise => vec![("mise", package_args(&["current"], name, &[]))],
         PackageManager::Asdf => vec![("asdf", package_args(&["list"], name, &[]))],
         PackageManager::Pacman => vec![("pacman", package_args(&["-Q"], name, &[]))],
         PackageManager::Dnf => vec![("dnf", package_args(&["list", "--installed"], name, &[]))],
@@ -224,9 +221,30 @@ fn package_managers_for_platform() -> Vec<PackageManager> {
     }
 }
 
+fn package_managers_for_app(app: &TrackedApp) -> Vec<PackageManager> {
+    let mut managers = package_managers_for_platform();
+    if let Some(method) = app.installation_method.as_deref() {
+        if let Some(index) = managers
+            .iter()
+            .position(|manager| manager.label().eq_ignore_ascii_case(method))
+        {
+            let saved = managers.remove(index);
+            managers.insert(0, saved);
+        }
+    }
+    managers
+}
+
+fn cached_package_latest(app: &TrackedApp) -> Option<String> {
+    let cached = app.package_latest_version.as_deref()?;
+    let github_latest = app.latest_version.as_deref()?;
+    package_versions_match(cached, github_latest).then(|| cached.to_string())
+}
+
 fn detect_package_installation(app: &TrackedApp) -> Option<PackageInstallation> {
+    let managers = package_managers_for_app(app);
     for name in package_names(app) {
-        for manager in package_managers_for_platform() {
+        for manager in managers.iter().copied() {
             for (program, args) in package_detect_commands(manager, &name) {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 let Ok(output) = run_command(program, &args, false) else {
@@ -243,11 +261,18 @@ fn detect_package_installation(app: &TrackedApp) -> Option<PackageInstallation> 
                 {
                     continue;
                 }
+                let version = if manager == PackageManager::Mise {
+                    parse_mise_current_version(&String::from_utf8_lossy(&output.stdout))
+                } else {
+                    parse_package_version(&output)
+                };
+                let latest_version =
+                    cached_package_latest(app).or_else(|| detect_package_latest(manager, &name));
                 return Some(PackageInstallation {
                     manager,
-                    latest_version: detect_package_latest(manager, &name),
+                    latest_version,
                     name,
-                    version: parse_package_version(&output),
+                    version,
                 });
             }
         }
@@ -268,6 +293,61 @@ fn parse_package_version(output: &Output) -> Option<String> {
     })
 }
 
+fn parse_mise_current_version(output: &str) -> Option<String> {
+    output.lines().rev().find_map(|line| {
+        let value = line.split_whitespace().last()?;
+        clean_version(value.rsplit('@').next().unwrap_or(value))
+    })
+}
+
+fn package_versions_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    if !left.chars().any(|character| character.is_ascii_digit())
+        || !right.chars().any(|character| character.is_ascii_digit())
+    {
+        return false;
+    }
+    !is_newer(left, right) && !is_newer(right, left)
+}
+
+fn verify_mise_update(installation: &PackageInstallation) -> Result<(), String> {
+    let output = run_command("mise", &["current", &installation.name], true)
+        .map_err(|error| format!("Could not verify the mise update: {error}"))?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Could not verify the mise update: {}",
+            error.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let active = parse_mise_current_version(&stdout).ok_or_else(|| {
+        format!(
+            "mise did not report an active version for {}.",
+            installation.name
+        )
+    })?;
+    if let Some(expected) = installation.latest_version.as_deref() {
+        if !package_versions_match(&active, expected) {
+            return Err(format!(
+                "mise update did not install {expected}; active version is {active}."
+            ));
+        }
+    }
+    if installation
+        .version
+        .as_deref()
+        .is_some_and(|previous| package_versions_match(previous, &active))
+    {
+        return Err(format!(
+            "mise upgrade did not change the active version ({active})."
+        ));
+    }
+    Ok(())
+}
+
 fn package_update_command(
     manager: PackageManager,
     name: &str,
@@ -280,7 +360,11 @@ fn package_update_command(
             true,
         ),
         PackageManager::Apk => ("apk", package_args(&["add", "--upgrade"], name, &[]), true),
-        PackageManager::Mise => ("mise", package_args(&["upgrade"], name, &[]), false),
+        PackageManager::Mise => (
+            "mise",
+            package_args(&["upgrade", "--bump"], name, &[]),
+            false,
+        ),
         PackageManager::Asdf => ("asdf", package_args(&["install"], name, &["latest"]), false),
         PackageManager::Pacman => (
             "pacman",
@@ -315,6 +399,9 @@ where
         run_command(program, &args, true)?;
     }
     on_progress(UpdateProgress::Verifying);
+    if installation.manager == PackageManager::Mise {
+        verify_mise_update(installation)?;
+    }
     Ok(format!(
         "Updated {} with {}.",
         installation.name,
@@ -1354,6 +1441,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mise_current_uses_active_version_and_compares_v_prefixes() {
+        let output = "lazydocker 0.25.0 (pruned in 24h)\nlazydocker 0.25.2 ~/.config/mise/config.toml 0.25.2";
+        assert_eq!(
+            parse_mise_current_version(output),
+            Some("0.25.2".to_string())
+        );
+        assert!(package_versions_match("0.25.2", "v0.25.2"));
+        assert!(!package_versions_match("0.25.0", "0.25.2"));
+    }
+
+    #[test]
+    fn saved_mise_manager_is_first_and_matching_cached_latest_is_reused() {
+        let mut app = TrackedApp::new(
+            "lazydocker".to_string(),
+            "https://github.com/jesseduffield/lazydocker".to_string(),
+            None,
+        );
+        app.installation_method = Some("mise".to_string());
+        assert_eq!(package_managers_for_app(&app)[0], PackageManager::Mise);
+
+        app.latest_version = Some("v0.25.2".to_string());
+        app.package_latest_version = Some("0.25.2".to_string());
+        assert_eq!(cached_package_latest(&app), Some("0.25.2".to_string()));
+        app.package_latest_version = Some("0.25.1".to_string());
+        assert_eq!(cached_package_latest(&app), None);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn normalizes_installed_app_names() {
@@ -1399,7 +1514,12 @@ mod tests {
             &["add", "--upgrade", "fish"],
             true,
         );
-        assert_update_command(PackageManager::Mise, "mise", &["upgrade", "fish"], false);
+        assert_update_command(
+            PackageManager::Mise,
+            "mise",
+            &["upgrade", "--bump", "fish"],
+            false,
+        );
         assert_update_command(
             PackageManager::Asdf,
             "asdf",
@@ -1450,7 +1570,7 @@ mod tests {
         );
         assert_eq!(
             package_detect_commands(PackageManager::Mise, "fish")[0].1,
-            ["ls", "--installed", "--no-header", "fish"]
+            ["current", "fish"]
         );
         assert_eq!(
             package_detect_commands(PackageManager::Asdf, "fish")[0].1,
