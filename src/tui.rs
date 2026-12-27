@@ -2,7 +2,10 @@ use crate::actions;
 use crate::catalog;
 use crate::checker;
 use crate::model::{is_newer, parse_add_input, Catalog, TrackedApp, ADD_USAGE};
-use crossterm::event::{self, Event, KeyCode, KeyEvent};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, MouseButton,
+    MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -13,6 +16,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
+use ratatui_markdown::{
+    markdown::MarkdownRenderer,
+    theme::{Generation, RichTextTheme},
+};
 use std::collections::VecDeque;
 use std::io::{self, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,14 +31,18 @@ pub fn run() -> Result<(), String> {
     let mut app = TuiApp::new()?;
     enable_raw_mode().map_err(|error| format!("Could not enable raw mode: {error}"))?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
         .map_err(|error| format!("Could not enter the alternate screen: {error}"))?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)
         .map_err(|error| format!("Could not initialize the terminal: {error}"))?;
     let result = run_loop(&mut terminal, &mut app);
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
     let _ = terminal.show_cursor();
     result
 }
@@ -55,8 +66,13 @@ fn run_loop(
         }
         app.poll_check();
         if event::poll(Duration::from_millis(50)).map_err(|error| error.to_string())? {
-            if let Event::Key(key) = event::read().map_err(|error| error.to_string())? {
-                app.handle_key(key);
+            match event::read().map_err(|error| error.to_string())? {
+                Event::Key(key) => app.handle_key(key),
+                Event::Mouse(mouse) => {
+                    let size = terminal.size().map_err(|error| error.to_string())?;
+                    app.handle_mouse(mouse, Rect::new(0, 0, size.width, size.height));
+                }
+                _ => {}
             }
         }
     }
@@ -89,10 +105,18 @@ enum CheckMessage {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditField {
-    Application,
+    Url,
+    Executable,
+    VersionFlag,
     Override,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailsTab {
+    Overview,
+    ReleaseNotes,
 }
 
 struct TuiApp {
@@ -101,8 +125,11 @@ struct TuiApp {
     mode: Mode,
     input: String,
     override_input: String,
+    edit_executable_input: String,
+    edit_version_flag_input: String,
     edit_field: EditField,
     detail_scroll: u16,
+    details_tab: DetailsTab,
     log_scroll: u16,
     status: Option<String>,
     should_quit: bool,
@@ -121,8 +148,11 @@ impl TuiApp {
             mode: Mode::Normal,
             input: String::new(),
             override_input: String::new(),
-            edit_field: EditField::Application,
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
             detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
             log_scroll: 0,
             status: None,
             should_quit: false,
@@ -158,18 +188,88 @@ impl TuiApp {
         }
     }
 
+    fn handle_mouse(&mut self, mouse: MouseEvent, terminal_area: Rect) {
+        let (_, list_area, details_area, _) = dashboard_layout(terminal_area);
+        // Crossterm has already normalized mouse coordinates to zero-based values.
+        let column = mouse.column;
+        let row = mouse.row;
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if matches!(&self.mode, Mode::EditApp(_)) => {
+                let edit_index = match self.mode.clone() {
+                    Mode::EditApp(index) => index,
+                    _ => return,
+                };
+                for (index, area) in self
+                    .edit_dialog_field_rects(terminal_area, edit_index)
+                    .iter()
+                    .enumerate()
+                {
+                    if rect_contains(*area, column, row) {
+                        self.edit_field = match index {
+                            0 => EditField::Url,
+                            1 => EditField::Executable,
+                            2 => EditField::VersionFlag,
+                            3 => EditField::Override,
+                            _ => continue,
+                        };
+                        break;
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) if matches!(&self.mode, Mode::Normal) => {
+                if rect_contains(list_area, column, row) {
+                    let row = row.saturating_sub(list_area.y + 1) as usize;
+                    if row < self.catalog.apps.len() {
+                        self.selected = row;
+                        self.detail_scroll = 0;
+                    }
+                    return;
+                }
+                let tabs = details_tab_rects(details_area);
+                if rect_contains(tabs[0], column, row) {
+                    self.set_details_tab(DetailsTab::Overview);
+                } else if rect_contains(tabs[1], column, row) {
+                    self.set_details_tab(DetailsTab::ReleaseNotes);
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let down = matches!(mouse.kind, MouseEventKind::ScrollDown);
+                if matches!(&self.mode, Mode::LogView) {
+                    if down {
+                        self.log_scroll = self.log_scroll.saturating_add(1);
+                    } else {
+                        self.log_scroll = self.log_scroll.saturating_sub(1);
+                    }
+                } else if rect_contains(list_area, column, row) {
+                    self.move_selection(!down);
+                } else if rect_contains(details_area, column, row) {
+                    self.scroll_details(down);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_normal_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(true),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(false),
+            KeyCode::Char('K') => self.scroll_details(false),
+            KeyCode::Char('J') => self.scroll_details(true),
             KeyCode::PageDown | KeyCode::Char(']') => self.scroll_details(true),
             KeyCode::PageUp | KeyCode::Char('[') => self.scroll_details(false),
+            KeyCode::Tab => self.set_details_tab(match self.details_tab {
+                DetailsTab::Overview => DetailsTab::ReleaseNotes,
+                DetailsTab::ReleaseNotes => DetailsTab::Overview,
+            }),
             KeyCode::Char('a') => {
                 self.mode = Mode::Add;
                 self.input.clear();
                 self.override_input.clear();
-                self.edit_field = EditField::Application;
+                self.edit_executable_input.clear();
+                self.edit_version_flag_input.clear();
+                self.edit_field = EditField::Url;
                 self.status = None;
             }
             KeyCode::Char('s') => {
@@ -180,9 +280,12 @@ impl TuiApp {
             KeyCode::Char('e') => {
                 if let Some(index) = self.selected_index() {
                     let app = &self.catalog.apps[index];
-                    self.input = edit_input(app);
+                    self.input = app.url.clone();
+                    self.edit_executable_input =
+                        app.executable.clone().unwrap_or_else(|| app.name.clone());
+                    self.edit_version_flag_input = app.version_flag.clone();
                     self.override_input = app.installed_version.clone().unwrap_or_default();
-                    self.edit_field = EditField::Application;
+                    self.edit_field = EditField::Url;
                     self.mode = Mode::EditApp(index);
                 }
             }
@@ -251,7 +354,9 @@ impl TuiApp {
                 self.mode = Mode::Normal;
                 self.input.clear();
                 self.override_input.clear();
-                self.edit_field = EditField::Application;
+                self.edit_executable_input.clear();
+                self.edit_version_flag_input.clear();
+                self.edit_field = EditField::Url;
                 self.status = None;
             }
             KeyCode::Enter => {
@@ -265,8 +370,10 @@ impl TuiApp {
             KeyCode::Tab => {
                 if matches!(&self.mode, Mode::EditApp(_)) {
                     self.edit_field = match self.edit_field {
-                        EditField::Application => EditField::Override,
-                        EditField::Override => EditField::Application,
+                        EditField::Url => EditField::Executable,
+                        EditField::Executable => EditField::VersionFlag,
+                        EditField::VersionFlag => EditField::Override,
+                        EditField::Override => EditField::Url,
                     };
                 }
             }
@@ -395,7 +502,15 @@ impl TuiApp {
             return;
         };
         match parse_add_input(self.input.trim()) {
-            Ok(replacement) => {
+            Ok(mut replacement) => {
+                let executable = self.edit_executable_input.trim().to_string();
+                replacement.executable = (!executable.is_empty()).then_some(executable);
+                let version_flag = self.edit_version_flag_input.trim().to_string();
+                replacement.version_flag = if version_flag.is_empty() {
+                    "-v".to_string()
+                } else {
+                    version_flag
+                };
                 let mut updated = existing;
                 updated.name = replacement.name;
                 updated.url = replacement.url;
@@ -408,6 +523,7 @@ impl TuiApp {
                 updated.latest_version = None;
                 updated.latest_release_date = None;
                 updated.release_notes = None;
+                updated.project_description = None;
                 updated.asset_url = None;
                 updated.asset_name = None;
                 updated.last_error = None;
@@ -416,6 +532,9 @@ impl TuiApp {
                 self.select_catalog_index(index);
                 self.mode = Mode::Normal;
                 self.input.clear();
+                self.override_input.clear();
+                self.edit_executable_input.clear();
+                self.edit_version_flag_input.clear();
                 self.start_check(vec![index]);
                 let save_result = self.save_catalog();
                 self.status = Some(match save_result {
@@ -426,6 +545,9 @@ impl TuiApp {
             Err(error) => {
                 self.mode = Mode::Normal;
                 self.input.clear();
+                self.override_input.clear();
+                self.edit_executable_input.clear();
+                self.edit_version_flag_input.clear();
                 self.status = Some(error);
             }
         }
@@ -533,6 +655,7 @@ impl TuiApp {
                                 app.latest_version = Some(check.latest_version);
                                 app.latest_release_date = check.latest_release_date;
                                 app.release_notes = check.release_notes;
+                                app.project_description = check.project_description;
                                 app.asset_url = check.asset_url;
                                 app.asset_name = check.asset_name;
                                 app.last_error = None;
@@ -692,10 +815,14 @@ impl TuiApp {
     }
 
     fn active_input_mut(&mut self) -> &mut String {
-        if matches!(&self.mode, Mode::EditApp(_)) && self.edit_field == EditField::Override {
-            &mut self.override_input
-        } else {
-            &mut self.input
+        if !matches!(&self.mode, Mode::EditApp(_)) {
+            return &mut self.input;
+        }
+        match self.edit_field {
+            EditField::Url => &mut self.input,
+            EditField::Executable => &mut self.edit_executable_input,
+            EditField::VersionFlag => &mut self.edit_version_flag_input,
+            EditField::Override => &mut self.override_input,
         }
     }
 
@@ -739,6 +866,13 @@ impl TuiApp {
             .unwrap_or(0);
     }
 
+    fn set_details_tab(&mut self, tab: DetailsTab) {
+        if self.details_tab != tab {
+            self.details_tab = tab;
+            self.detail_scroll = 0;
+        }
+    }
+
     fn scroll_details(&mut self, down: bool) {
         if down {
             self.detail_scroll = self.detail_scroll.saturating_add(1);
@@ -760,18 +894,7 @@ impl TuiApp {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
-        let vertical = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(3),
-                Constraint::Length(5),
-            ])
-            .split(frame.area());
-        let body = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-            .split(vertical[1]);
+        let (header_area, list_area, details_area, footer_area) = dashboard_layout(frame.area());
 
         let update_count = self
             .catalog
@@ -785,10 +908,10 @@ impl TuiApp {
         ))
         .style(Style::default().fg(Color::Cyan))
         .block(Block::default().borders(Borders::ALL).title("Dashboard"));
-        frame.render_widget(header, vertical[0]);
+        frame.render_widget(header, header_area);
 
         let sorted_indices = self.sorted_app_indices();
-        let row_width = body[0].width.saturating_sub(4) as usize;
+        let row_width = list_area.width.saturating_sub(4) as usize;
         let (current_width, latest_width) = version_column_widths(&self.catalog.apps);
         let items: Vec<ListItem> = sorted_indices
             .iter()
@@ -814,57 +937,76 @@ impl TuiApp {
                     .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol("> ");
-        frame.render_stateful_widget(list, body[0], &mut list_state);
+        frame.render_stateful_widget(list, list_area, &mut list_state);
 
-        let detail = match sorted_indices
+        let selected_app = sorted_indices
             .get(self.selected)
             .and_then(|index| self.catalog.apps.get(*index))
-        {
-            Some(app) => {
-                let installed = app.effective_installed_version().unwrap_or("not detected");
-                let override_note = if app.installed_version.is_some() {
-                    " (manual override)"
-                } else {
-                    ""
-                };
-                format!(
-                    "Name: {}\nRepository: {}\nStatus: {}\nCLI: {}\nInstalled: {}{}\nLatest: {}\nLatest release date: {}\n\nRelease notes:\n{}\n\n{}",
-                    app.name,
-                    app.url,
-                    if app.disabled { "disabled" } else { "enabled" },
-                    app.executable
-                        .as_deref()
-                        .map(|executable| format!("{executable} {}", app.version_flag))
-                        .unwrap_or_else(|| "not set".to_string()),
-                    installed,
-                    override_note,
-                    app.latest_version.as_deref().unwrap_or("not checked"),
-                    release_date_label(app.latest_release_date.as_deref()),
-                    app.release_notes.as_deref().unwrap_or("No release notes available."),
-                    app.last_error
-                        .clone()
-                        .unwrap_or_else(|| "No check error.".to_string())
-                )
+            .cloned();
+        let detail_block = Block::default()
+            .borders(Borders::ALL)
+            .title("Details ([/] scroll)");
+        frame.render_widget(Clear, details_area);
+        frame.render_widget(detail_block, details_area);
+        let tabs = details_tab_rects(details_area);
+        draw_detail_tab(
+            frame,
+            tabs[0],
+            "overview",
+            self.details_tab == DetailsTab::Overview,
+        );
+        draw_detail_tab(
+            frame,
+            tabs[1],
+            "release notes",
+            self.details_tab == DetailsTab::ReleaseNotes,
+        );
+        let bullet_area = Rect::new(
+            tabs[0].x.saturating_add(tabs[0].width),
+            tabs[0].y,
+            3,
+            DETAILS_TAB_HEIGHT,
+        );
+        frame.render_widget(
+            Paragraph::new(" • ").style(Style::default().fg(Color::DarkGray)),
+            bullet_area,
+        );
+        let content_area = details_content_area(details_area);
+        match (&selected_app, self.details_tab) {
+            (Some(app), DetailsTab::Overview) => {
+                frame.render_widget(
+                    Paragraph::new(overview_text(app))
+                        .wrap(Wrap { trim: false })
+                        .scroll((self.detail_scroll, 0)),
+                    content_area,
+                );
             }
-            None => "Press 'a' to add an application.".to_string(),
-        };
-        let detail = Paragraph::new(detail)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Details ([/] scroll)"),
-            )
-            .wrap(Wrap { trim: false })
-            .scroll((self.detail_scroll, 0));
-        frame.render_widget(detail, body[1]);
-
+            (Some(app), DetailsTab::ReleaseNotes) => {
+                let markdown = app
+                    .release_notes
+                    .as_deref()
+                    .unwrap_or("No release notes available.");
+                frame.render_widget(
+                    Paragraph::new(markdown_lines(markdown, content_area.width))
+                        .wrap(Wrap { trim: false })
+                        .scroll((self.detail_scroll, 0)),
+                    content_area,
+                );
+            }
+            _ => {
+                frame.render_widget(
+                    Paragraph::new("Press 'a' to add an application."),
+                    content_area,
+                );
+            }
+        }
         let status = self.status.clone().unwrap_or_else(|| "Ready.".to_string());
         let footer = Paragraph::new(format!(
-            "q quit  a add  e edit  d disable  x delete  s settings\nc check  r check all  u update  l log\n{status}"
+            "q quit  a add  e edit  d disable  x delete  s settings\nc check  r check all  u update  l log  Tab details\n{status}"
         ))
         .block(Block::default().borders(Borders::ALL).title("Controls"))
         .wrap(Wrap { trim: false });
-        frame.render_widget(footer, vertical[2]);
+        frame.render_widget(footer, footer_area);
 
         if !matches!(&self.mode, Mode::Normal) {
             self.draw_dialog(frame);
@@ -1058,7 +1200,7 @@ impl TuiApp {
     }
 
     fn draw_edit_dialog(&mut self, frame: &mut Frame, index: usize) {
-        let area = centered_rect(80, 70, frame.area());
+        let area = self.edit_dialog_area(frame.area(), index);
         let block = Block::default()
             .borders(Borders::ALL)
             .title("Edit application");
@@ -1068,53 +1210,96 @@ impl TuiApp {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(3),
+                Constraint::Min(1),
+                Constraint::Length(3),
+                Constraint::Length(3),
                 Constraint::Length(3),
                 Constraint::Length(3),
                 Constraint::Length(1),
             ])
             .split(inner);
+        let field_rects = self.edit_dialog_field_rects(frame.area(), index);
         let name = self.app_name(index);
+        frame.render_widget(Paragraph::new(name), chunks[0]);
         frame.render_widget(
-            Paragraph::new(format!("{name}\n{ADD_USAGE}")).wrap(Wrap { trim: false }),
-            chunks[0],
+            edit_field_widget(
+                "Repository URL",
+                &self.input,
+                self.edit_field == EditField::Url,
+            ),
+            field_rects[0],
         );
-
-        let source_active = self.edit_field == EditField::Application;
-        let source_title = if source_active {
-            "Application / CLI (Tab)"
-        } else {
-            "Application / CLI"
-        };
-        let source_style = if source_active {
-            Style::default().fg(Color::Yellow)
-        } else {
-            Style::default()
-        };
-        let source = Paragraph::new(format!("> {}", self.input))
-            .block(Block::default().borders(Borders::ALL).title(source_title))
-            .style(source_style);
-        frame.render_widget(source, chunks[1]);
-
-        let override_active = self.edit_field == EditField::Override;
-        let override_title = if override_active {
-            "Installed-version override (Tab)"
-        } else {
-            "Installed-version override (optional)"
-        };
-        let override_style = if override_active {
-            Style::default().fg(Color::Yellow)
-        } else {
-            Style::default()
-        };
-        let override_input = Paragraph::new(format!("> {}", self.override_input))
-            .block(Block::default().borders(Borders::ALL).title(override_title))
-            .style(override_style);
-        frame.render_widget(override_input, chunks[2]);
         frame.render_widget(
-            Paragraph::new("Tab switch field  Enter save  Esc cancel"),
-            chunks[3],
+            edit_field_widget(
+                "Executable",
+                &self.edit_executable_input,
+                self.edit_field == EditField::Executable,
+            ),
+            field_rects[1],
         );
+        frame.render_widget(
+            edit_field_widget(
+                "Version flag",
+                &self.edit_version_flag_input,
+                self.edit_field == EditField::VersionFlag,
+            ),
+            field_rects[2],
+        );
+        frame.render_widget(
+            edit_field_widget(
+                "Installed-version override",
+                &self.override_input,
+                self.edit_field == EditField::Override,
+            ),
+            field_rects[3],
+        );
+        frame.render_widget(
+            Paragraph::new("Tab/click  Enter save  Esc cancel"),
+            chunks[5],
+        );
+    }
+
+    fn edit_dialog_area(&self, terminal_area: Rect, index: usize) -> Rect {
+        let name = self.app_name(index);
+        let text_width = |value: &str| value.chars().count();
+        let content_width = [
+            text_width(&name),
+            text_width(&self.input),
+            text_width(&self.edit_executable_input),
+            text_width(&self.edit_version_flag_input),
+            text_width(&self.override_input),
+            text_width("Repository URL") + 6,
+            text_width("Executable") + 6,
+            text_width("Version flag") + 6,
+            text_width("Installed-version override") + 6,
+            text_width("Edit application") + 4,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(32);
+        let width = (((content_width + 4)
+            .max(36)
+            .min(terminal_area.width as usize)) as u16)
+            .max(1);
+        let height = 16.min(terminal_area.height).max(1);
+        centered_size(terminal_area, width, height)
+    }
+
+    fn edit_dialog_field_rects(&self, terminal_area: Rect, index: usize) -> [Rect; 4] {
+        let area = self.edit_dialog_area(terminal_area, index);
+        let inner = Block::default().borders(Borders::ALL).inner(area);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        [chunks[1], chunks[2], chunks[3], chunks[4]]
     }
 
     fn app_name(&self, index: usize) -> String {
@@ -1123,6 +1308,123 @@ impl TuiApp {
             .get(index)
             .map(|app| app.name.clone())
             .unwrap_or_else(|| "application".to_string())
+    }
+}
+
+fn dashboard_layout(area: Rect) -> (Rect, Rect, Rect, Rect) {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(3),
+            Constraint::Length(5),
+        ])
+        .split(area);
+    let body = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(vertical[1]);
+    (vertical[0], body[0], body[1], vertical[2])
+}
+
+fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
+    column >= area.x
+        && column < area.x.saturating_add(area.width)
+        && row >= area.y
+        && row < area.y.saturating_add(area.height)
+}
+
+const DETAILS_TAB_HEIGHT: u16 = 1;
+
+fn details_tab_rects(area: Rect) -> [Rect; 2] {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    [
+        Rect::new(inner.x, inner.y, 10, DETAILS_TAB_HEIGHT),
+        Rect::new(inner.x.saturating_add(13), inner.y, 15, DETAILS_TAB_HEIGHT),
+    ]
+}
+
+fn details_content_area(area: Rect) -> Rect {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    Rect::new(
+        inner.x,
+        inner.y.saturating_add(DETAILS_TAB_HEIGHT),
+        inner.width,
+        inner.height.saturating_sub(DETAILS_TAB_HEIGHT),
+    )
+}
+
+fn draw_detail_tab(frame: &mut Frame, area: Rect, title: &str, selected: bool) {
+    let style = if selected {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(format!("[{title}]")).style(style), area);
+}
+
+fn markdown_lines(markdown: &str, width: u16) -> Vec<Line<'static>> {
+    let renderer = MarkdownRenderer::new(width.max(1) as usize);
+    let blocks = renderer.parse(markdown);
+    renderer.render(&blocks, &ObtineoTheme)
+}
+
+struct ObtineoTheme;
+
+impl RichTextTheme for ObtineoTheme {
+    fn generation(&self) -> Generation {
+        Generation(1)
+    }
+    fn get_text_color(&self) -> Color {
+        Color::White
+    }
+    fn get_muted_text_color(&self) -> Color {
+        Color::DarkGray
+    }
+    fn get_primary_color(&self) -> Color {
+        Color::Cyan
+    }
+    fn get_secondary_color(&self) -> Color {
+        Color::Blue
+    }
+    fn get_info_color(&self) -> Color {
+        Color::LightBlue
+    }
+    fn get_background_color(&self) -> Color {
+        Color::Black
+    }
+    fn get_border_color(&self) -> Color {
+        Color::DarkGray
+    }
+    fn get_focused_border_color(&self) -> Color {
+        Color::White
+    }
+    fn get_popup_selected_background(&self) -> Color {
+        Color::DarkGray
+    }
+    fn get_popup_selected_text_color(&self) -> Color {
+        Color::White
+    }
+    fn get_json_key_color(&self) -> Color {
+        Color::LightCyan
+    }
+    fn get_json_string_color(&self) -> Color {
+        Color::Green
+    }
+    fn get_json_number_color(&self) -> Color {
+        Color::Yellow
+    }
+    fn get_json_bool_color(&self) -> Color {
+        Color::Magenta
+    }
+    fn get_json_null_color(&self) -> Color {
+        Color::DarkGray
+    }
+    fn get_accent_yellow(&self) -> Color {
+        Color::Yellow
     }
 }
 
@@ -1253,6 +1555,39 @@ fn ljust(value: &str, width: usize) -> String {
     result
 }
 
+fn overview_text(app: &TrackedApp) -> String {
+    let name = app.name.clone();
+    let underline = "-".repeat(name.chars().count().max(4));
+    let description = app
+        .project_description
+        .as_deref()
+        .unwrap_or("No project description available.");
+    let status = if app.disabled {
+        "🔴 disabled"
+    } else {
+        "🟢 enabled"
+    };
+    let installed = app.effective_installed_version().unwrap_or("not detected");
+    let override_note = if app.installed_version.is_some() {
+        " (manual override)"
+    } else {
+        ""
+    };
+    format!(
+        "{name}\n{underline}\n\n{description}\n\nurl: {}\nstatus: {status}\ncli: {}\ninstalled: {installed}{override_note}\nlatest: {}\nlatest release date: {}\n\nerror: {}",
+        app.url,
+        app.executable
+            .as_deref()
+            .map(|executable| format!("{executable} {}", app.version_flag))
+            .unwrap_or_else(|| "not set".to_string()),
+        app.latest_version.as_deref().unwrap_or("not checked"),
+        release_date_label(app.latest_release_date.as_deref()),
+        app.last_error
+            .clone()
+            .unwrap_or_else(|| "none".to_string())
+    )
+}
+
 fn release_date_label(value: Option<&str>) -> String {
     value
         .and_then(|value| value.split('T').next())
@@ -1261,9 +1596,31 @@ fn release_date_label(value: Option<&str>) -> String {
         .to_string()
 }
 
-fn edit_input(app: &crate::model::TrackedApp) -> String {
-    let executable = app.executable.as_deref().unwrap_or(&app.name);
-    format!("github {} {executable} {}", app.url, app.version_flag)
+fn edit_field_widget(title: &str, value: &str, active: bool) -> Paragraph<'static> {
+    let title = if active {
+        format!("{title} (Tab)")
+    } else {
+        title.to_string()
+    };
+    let style = if active {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default()
+    };
+    Paragraph::new(format!("> {value}"))
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .style(style)
+}
+
+fn centered_size(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -1292,6 +1649,8 @@ mod tests {
     use crossterm::event::KeyModifiers;
     use ratatui::{backend::TestBackend, Terminal};
 
+    static CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn add_key_renders_a_visible_dialog() {
         let mut app = TuiApp {
@@ -1300,8 +1659,11 @@ mod tests {
             mode: Mode::Normal,
             input: String::new(),
             override_input: String::new(),
-            edit_field: EditField::Application,
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
             detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
             log_scroll: 0,
             status: None,
             should_quit: false,
@@ -1337,6 +1699,7 @@ mod tests {
         tracked.latest_version = Some("4.10.0".to_string());
         tracked.latest_release_date = Some("2026-11-16T00:00:00Z".to_string());
         tracked.release_notes = Some("Fixed bugs and improved performance.".to_string());
+        tracked.project_description = Some("A friendly command line shell.".to_string());
         catalog.apps.push(tracked);
         let mut app = TuiApp {
             catalog,
@@ -1344,8 +1707,11 @@ mod tests {
             mode: Mode::Normal,
             input: String::new(),
             override_input: String::new(),
-            edit_field: EditField::Application,
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
             detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
             log_scroll: 0,
             status: None,
             should_quit: false,
@@ -1366,16 +1732,157 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(content.contains("Installed: 3.6.0"));
-        assert!(content.contains("Latest release date: 2026-11-16"));
+        assert!(content.contains("----------"));
+        assert!(content.contains("A friendly command line shell."));
+        assert!(content.contains("url: https://github.com/fish-shell/fish-shell"));
+        assert!(content.contains("status: "));
+        assert!(content.contains("enabled"));
+        assert!(content.contains("installed: 3.6.0"));
+        assert!(content.contains("latest release date: 2026-11-16"));
         assert!(!content.contains("Detected:"));
         assert!(!content.contains("Override:"));
-        assert!(content.contains("Release notes:"));
+        assert!(content.contains("[overview]"));
+        assert!(content.contains("[release notes]"));
+        assert!(content.contains("•"));
+        assert!(!content.contains("Fixed bugs"));
+
+        app.set_details_tab(DetailsTab::ReleaseNotes);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let content = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
         assert!(content.contains("Fixed bugs"));
     }
 
     #[test]
+    fn edit_dialog_separates_url_executable_flag_and_override() {
+        let _env_guard = CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "obtineo-edit-fields-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let previous_config_dir = std::env::var_os(catalog::CONFIG_DIR_VARIABLE);
+        std::env::set_var(catalog::CONFIG_DIR_VARIABLE, &directory);
+
+        let mut catalog = Catalog::default();
+        let mut tracked = parse_add_input("https://github.com/fish-shell/fish-shell").unwrap();
+        tracked.installed_version = Some("4.9.0".to_string());
+        catalog.apps.push(tracked);
+        let mut app = TuiApp {
+            catalog,
+            selected: 0,
+            mode: Mode::Normal,
+            input: String::new(),
+            override_input: String::new(),
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
+            detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
+            log_scroll: 0,
+            status: None,
+            should_quit: false,
+            update_receiver: None,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_progress: None,
+            check_receiver: Some(std::sync::mpsc::channel().1),
+            update_password: None,
+        };
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::EditApp(0)));
+        assert_eq!(app.input, "https://github.com/fish-shell/fish-shell");
+        assert_eq!(app.edit_executable_input, "fish");
+        assert_eq!(app.edit_version_flag_input, "--version");
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(app.edit_field, EditField::Executable));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(app.edit_field, EditField::VersionFlag));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(app.edit_field, EditField::Override));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(app.edit_field, EditField::Url));
+
+        let terminal_area = Rect::new(0, 0, 120, 40);
+        let modal_area = app.edit_dialog_area(terminal_area, 0);
+        assert!(modal_area.height <= 16);
+        assert!(modal_area.width < terminal_area.width);
+        let fields = app.edit_dialog_field_rects(terminal_area, 0);
+        for (index, expected) in [
+            EditField::Url,
+            EditField::Executable,
+            EditField::VersionFlag,
+            EditField::Override,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let field = fields[index];
+            app.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: field.x,
+                    row: field.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                terminal_area,
+            );
+            assert_eq!(app.edit_field, expected);
+        }
+
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let content = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(content.contains("Repository URL"));
+        assert!(content.contains("Executable"));
+        assert!(content.contains("Version flag"));
+        assert!(content.contains("Installed-version override"));
+        assert!(!content.contains("github https://github.com/fish-shell/fish-shell"));
+
+        app.edit_executable_input = "fish-custom".to_string();
+        app.edit_version_flag_input = "-V".to_string();
+        app.override_input = "4.8.0".to_string();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let loaded = catalog::load_from(&directory.join("config.toml")).unwrap();
+        assert_eq!(
+            loaded.apps[0].url,
+            "https://github.com/fish-shell/fish-shell"
+        );
+        assert_eq!(loaded.apps[0].executable.as_deref(), Some("fish-custom"));
+        assert_eq!(loaded.apps[0].version_flag, "-V");
+        assert_eq!(loaded.apps[0].installed_version.as_deref(), Some("4.8.0"));
+
+        if let Some(value) = previous_config_dir {
+            std::env::set_var(catalog::CONFIG_DIR_VARIABLE, value);
+        } else {
+            std::env::remove_var(catalog::CONFIG_DIR_VARIABLE);
+        }
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
     fn settings_masks_and_persists_github_token() {
+        let _env_guard = CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1392,8 +1899,11 @@ mod tests {
             mode: Mode::Normal,
             input: String::new(),
             override_input: String::new(),
-            edit_field: EditField::Application,
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
             detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
             log_scroll: 0,
             status: None,
             should_quit: false,
@@ -1442,6 +1952,44 @@ mod tests {
             std::env::remove_var(catalog::CONFIG_DIR_VARIABLE);
         }
         std::fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn overview_formats_name_description_url_and_status() {
+        let mut app = TrackedApp::new(
+            "BatteryWatts".to_string(),
+            "https://github.com/umair-akhtar/BatteryWatts".to_string(),
+            None,
+        );
+        app.project_description = Some(
+            "Native macOS menu-bar app showing live charging watts, charger wattage, time-to-full, and battery % next to the battery icon."
+                .to_string(),
+        );
+        let text = overview_text(&app);
+        assert!(text.starts_with("BatteryWatts\n------------\n\nNative macOS menu-bar app"));
+        assert!(text.contains("url: https://github.com/umair-akhtar/BatteryWatts"));
+        assert!(text.contains("status: 🟢 enabled"));
+        app.disabled = true;
+        assert!(overview_text(&app).contains("status: 🔴 disabled"));
+    }
+
+    #[test]
+    fn markdown_release_notes_are_rendered() {
+        let lines = markdown_lines("# Hello\n\n**bold** and `code`", 80);
+        let text = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Hello"));
+        assert!(text.contains("bold"));
+        assert!(text.contains("code"));
+        assert!(!text.contains("**bold**"));
     }
 
     #[test]
@@ -1517,8 +2065,11 @@ mod tests {
             mode: Mode::Normal,
             input: String::new(),
             override_input: String::new(),
-            edit_field: EditField::Application,
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
             detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
             log_scroll: 0,
             status: None,
             should_quit: false,
@@ -1569,8 +2120,11 @@ mod tests {
             mode: Mode::ConfirmUpdate(0),
             input: String::new(),
             override_input: String::new(),
-            edit_field: EditField::Application,
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
             detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
             log_scroll: 0,
             status: None,
             should_quit: false,
@@ -1594,8 +2148,11 @@ mod tests {
             mode: Mode::LogView,
             input: String::new(),
             override_input: String::new(),
-            edit_field: EditField::Application,
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
             detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
             log_scroll: 0,
             status: None,
             should_quit: false,
@@ -1625,8 +2182,11 @@ mod tests {
             mode: Mode::RootPassword(0),
             input: "secret".to_string(),
             override_input: String::new(),
-            edit_field: EditField::Application,
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
             detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
             log_scroll: 0,
             status: None,
             should_quit: false,
@@ -1667,8 +2227,11 @@ mod tests {
             mode: Mode::Normal,
             input: String::new(),
             override_input: String::new(),
-            edit_field: EditField::Application,
+            edit_executable_input: String::new(),
+            edit_version_flag_input: String::new(),
+            edit_field: EditField::Url,
             detail_scroll: 0,
+            details_tab: DetailsTab::Overview,
             log_scroll: 0,
             status: None,
             should_quit: false,
@@ -1683,9 +2246,61 @@ mod tests {
         assert_eq!(app.selected, 1);
         app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
         assert_eq!(app.selected, 0);
+        app.set_details_tab(DetailsTab::ReleaseNotes);
+        app.handle_key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE));
+        assert_eq!(app.detail_scroll, 1);
+        assert_eq!(app.selected, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::NONE));
+        assert_eq!(app.detail_scroll, 0);
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.selected, 1);
         app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.selected, 0);
+
+        let terminal_area = Rect::new(0, 0, 100, 30);
+        assert_eq!(
+            details_tab_rects(terminal_area)[1].height,
+            DETAILS_TAB_HEIGHT
+        );
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 3,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert_eq!(app.selected, 1);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 75,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert_eq!(app.details_tab, DetailsTab::ReleaseNotes);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 60,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert_eq!(app.detail_scroll, 1);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 60,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert_eq!(app.detail_scroll, 0);
     }
 }

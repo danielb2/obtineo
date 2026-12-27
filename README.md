@@ -7,8 +7,8 @@ by Obtainium and Updainium. It does not connect to or modify either project.
 
 - Add any GitHub repository by pasting its URL.
 - Automatic release checks on add/edit and for missing data at startup.
-- Release notes and the latest release date in the details pane, with scrolling
-  for long notes.
+- Overview includes the repository About description and latest release date;
+  release notes render as Markdown in a dedicated details tab.
 - Automatic installed-version detection and manual overrides in the edit dialog.
 - macOS app-bundle detection using the same plist-based approach as Updainium.
 - Edit, delete, disable, and re-enable applications.
@@ -35,8 +35,9 @@ obtineo -v
 
 - `q`: quit
 - `j` / `k` or arrow keys: move between applications
+- `J` / `K`: scroll the details/right pane
 - `a`: open the add-application dialog
-- `e`: edit the selected application (Tab switches between CLI and override fields)
+- `e`: edit URL, executable, version flag, and installed-version override separately
 - `d`: disable or enable the selected application
 - `x` or Delete: delete after confirmation
 - `c`: check the selected application
@@ -45,6 +46,8 @@ obtineo -v
 - `u`: update after confirmation
 - `Esc`: cancel the active download or installation
 - `l`: open the selected application's update log
+- `Tab`: switch between Overview and Release notes in the details pane
+- Mouse: click apps, detail tabs, and edit fields; scroll the list, details, or log viewer
 - `[` / `]` or Page Up / Page Down: scroll the details pane or log viewer
 
 ## Adding an application
@@ -66,9 +69,10 @@ Known conventions are inferred from the repository URL. Fish uses `fish
 repository name as the executable and `-v` as the version flag. Press `e` to
 override these settings later.
 
-The edit dialog also contains the installed-version override. Leave the
-override empty to use the automatically detected version again. The dashboard
-shows one effective **Installed** value.
+The edit dialog has separate repository URL, executable, version-flag, and
+installed-version override fields. Leave the override empty to use the
+automatically detected version again. The dashboard shows one effective
+**Installed** value.
 
 ## Installed-version detection
 

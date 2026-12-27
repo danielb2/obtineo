@@ -11,6 +11,7 @@ pub struct CheckResult {
     pub asset_url: Option<String>,
     pub asset_name: Option<String>,
     pub release_notes: Option<String>,
+    pub project_description: Option<String>,
 }
 
 pub fn check_app(app: &TrackedApp, github_token: Option<&str>) -> Result<CheckResult, String> {
@@ -23,6 +24,9 @@ fn check_repository(
 ) -> Result<CheckResult, String> {
     let (owner, repository) = parse_github_repository(repository_url)?;
     let base_url = format!("https://api.github.com/repos/{owner}/{repository}");
+    let project_description = get_json(&base_url, github_token)
+        .ok()
+        .and_then(|repository| repository_description(&repository));
 
     if let Ok(release) = get_json(&format!("{base_url}/releases/latest"), github_token) {
         if let Some(latest_version) = release_version(&release) {
@@ -35,6 +39,7 @@ fn check_repository(
                 asset_url,
                 asset_name,
                 release_notes: release_notes(&release),
+                project_description: project_description.clone(),
             });
         }
     }
@@ -47,6 +52,7 @@ fn check_repository(
                 asset_url: None,
                 asset_name: None,
                 release_notes: None,
+                project_description: project_description.clone(),
             });
         }
     }
@@ -65,6 +71,7 @@ fn check_repository(
         asset_url: None,
         asset_name: None,
         release_notes: None,
+        project_description: project_description.clone(),
     })
 }
 
@@ -103,6 +110,15 @@ fn release_notes(release: &Value) -> Option<String> {
     release
         .get("body")
         .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn repository_description(repository: &Value) -> Option<String> {
+    repository
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
         .map(str::to_string)
 }
 
@@ -279,6 +295,19 @@ fn asset_score(name: &str, platform: &str, architecture: &str) -> i32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reads_repository_description() {
+        let repository = json!({
+            "description": "Native macOS menu-bar app showing live charging watts, charger wattage, time-to-full, and battery % next to the battery icon."
+        });
+        assert_eq!(
+            repository_description(&repository).as_deref(),
+            Some("Native macOS menu-bar app showing live charging watts, charger wattage, time-to-full, and battery % next to the battery icon.")
+        );
+        assert_eq!(repository_description(&json!({"description": null})), None);
+        assert_eq!(repository_description(&json!({"description": "  "})), None);
+    }
 
     #[test]
     fn reads_release_publication_date() {
