@@ -1,4 +1,6 @@
-use crate::model::Catalog;
+use crate::model::{default_version_flag, Catalog, TrackedApp};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -29,12 +31,168 @@ pub fn data_dir() -> PathBuf {
     default_data_dir()
 }
 
-pub fn catalog_path() -> PathBuf {
+pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
+}
+
+pub fn catalog_path() -> PathBuf {
+    data_dir().join("metadata.toml")
 }
 
 fn legacy_catalog_path() -> PathBuf {
     config_dir().join("catalog.json")
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ConfigFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    github_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left_panel_percent: Option<u16>,
+    #[serde(default)]
+    apps: Vec<AppConfig>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppConfig {
+    id: String,
+    name: String,
+    url: String,
+    #[serde(default)]
+    executable: Option<String>,
+    #[serde(default = "default_version_flag")]
+    version_flag: String,
+    #[serde(default)]
+    installed_version: Option<String>,
+    #[serde(default)]
+    disabled: bool,
+}
+
+impl AppConfig {
+    fn from_app(app: &TrackedApp) -> Self {
+        Self {
+            id: app.id.clone(),
+            name: app.name.clone(),
+            url: app.url.clone(),
+            executable: app.executable.clone(),
+            version_flag: app.version_flag.clone(),
+            installed_version: app.installed_version.clone(),
+            disabled: app.disabled,
+        }
+    }
+
+    fn blank_app(&self) -> TrackedApp {
+        let mut app = TrackedApp::new(
+            self.name.clone(),
+            self.url.clone(),
+            self.installed_version.clone(),
+        );
+        app.id = self.id.clone();
+        app.executable = self.executable.clone();
+        app.version_flag = self.version_flag.clone();
+        app.disabled = self.disabled;
+        app
+    }
+
+    fn apply_to(&self, app: &mut TrackedApp) {
+        app.id = self.id.clone();
+        app.name = self.name.clone();
+        app.url = self.url.clone();
+        app.executable = self.executable.clone();
+        app.version_flag = self.version_flag.clone();
+        app.installed_version = self.installed_version.clone();
+        app.disabled = self.disabled;
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct AppData {
+    #[serde(default)]
+    apps: Vec<TrackedApp>,
+}
+
+fn config_from_catalog(catalog: &Catalog) -> ConfigFile {
+    ConfigFile {
+        github_token: catalog.github_token.clone(),
+        left_panel_percent: catalog.left_panel_percent,
+        apps: catalog.apps.iter().map(AppConfig::from_app).collect(),
+    }
+}
+
+fn app_data_from_catalog(catalog: &Catalog) -> AppData {
+    AppData {
+        apps: catalog.apps.clone(),
+    }
+}
+
+fn merge_storage(config: ConfigFile, data: AppData) -> Catalog {
+    let ConfigFile {
+        github_token,
+        left_panel_percent,
+        apps: config_apps,
+    } = config;
+    let mut apps = Vec::new();
+    for config_app in config_apps {
+        let mut app = data
+            .apps
+            .iter()
+            .find(|app| app.id == config_app.id)
+            .cloned()
+            .unwrap_or_else(|| config_app.blank_app());
+        config_app.apply_to(&mut app);
+        apps.push(app);
+    }
+    for app in data.apps {
+        if !apps.iter().any(|existing| existing.id == app.id) {
+            apps.push(app);
+        }
+    }
+    Catalog {
+        github_token,
+        left_panel_percent,
+        apps,
+    }
+}
+
+fn read_projection<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(T::default());
+        }
+        Err(error) => {
+            return Err(format!("Could not read {}: {error}", path.display()));
+        }
+    };
+    if is_toml(path) {
+        toml::from_str(&text)
+            .map_err(|error| format!("Could not parse {}: {error}", path.display()))
+    } else {
+        serde_json::from_str(&text)
+            .map_err(|error| format!("Could not parse {}: {error}", path.display()))
+    }
+}
+
+fn write_projection<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    }
+    let text = if is_toml(path) {
+        toml::to_string_pretty(value).map_err(|error| error.to_string())?
+    } else {
+        serde_json::to_string_pretty(value).map_err(|error| error.to_string())?
+    };
+    fs::write(path, text).map_err(|error| format!("Could not write {}: {error}", path.display()))
+}
+
+fn save_config(path: &Path, settings: &ConfigFile) -> Result<(), String> {
+    write_projection(path, settings)
+}
+
+fn save_app_data(path: &Path, data: &AppData) -> Result<(), String> {
+    write_projection(path, data)
 }
 
 pub fn download_dir() -> PathBuf {
@@ -65,16 +223,35 @@ pub fn log_path_for_app(app_name: &str) -> PathBuf {
 }
 
 pub fn load() -> Result<Catalog, String> {
-    let path = catalog_path();
-    if path.exists() {
-        return load_from(&path);
+    let settings_path = config_path();
+    let data_path = catalog_path();
+    if data_path.exists() {
+        let config = read_projection::<ConfigFile>(&settings_path)?;
+        let mut data = read_projection::<AppData>(&data_path)?;
+        let legacy = load_from(&settings_path)?;
+        for app in legacy.apps {
+            if !data.apps.iter().any(|existing| existing.id == app.id) {
+                data.apps.push(app);
+            }
+        }
+        let merged = merge_storage(config, data);
+        save(&merged)?;
+        return Ok(merged);
+    }
+
+    if settings_path.exists() {
+        let legacy = load_from(&settings_path)?;
+        save_app_data(&data_path, &app_data_from_catalog(&legacy))?;
+        save_config(&settings_path, &config_from_catalog(&legacy))?;
+        return Ok(legacy);
     }
 
     let legacy_path = legacy_catalog_path();
     if legacy_path.exists() {
-        let catalog = load_from(&legacy_path)?;
-        save_to(&catalog, &path)?;
-        return Ok(catalog);
+        let legacy = load_from(&legacy_path)?;
+        save_app_data(&data_path, &app_data_from_catalog(&legacy))?;
+        save_config(&settings_path, &config_from_catalog(&legacy))?;
+        return Ok(legacy);
     }
     Ok(Catalog::default())
 }
@@ -98,9 +275,12 @@ pub fn load_from(path: &Path) -> Result<Catalog, String> {
 }
 
 pub fn save(catalog: &Catalog) -> Result<(), String> {
-    save_to(catalog, &catalog_path())
+    save_app_data(&catalog_path(), &app_data_from_catalog(catalog))?;
+    save_config(&config_path(), &config_from_catalog(catalog))?;
+    Ok(())
 }
 
+#[cfg(test)]
 pub fn save_to(catalog: &Catalog, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -227,6 +407,54 @@ mod tests {
         assert_eq!(loaded.apps[0].name, "tmux");
         assert_eq!(loaded.github_token.as_deref(), Some("test-github-token"));
         assert_eq!(loaded.left_panel_percent, Some(35));
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn config_and_metadata_are_stored_separately() {
+        let directory = scratch_dir("split-storage");
+        let config_path = directory.join("config.toml");
+        let metadata_path = directory.join("metadata.toml");
+        let mut catalog = Catalog::default();
+        catalog.github_token = Some("test-token".to_string());
+        catalog.left_panel_percent = Some(40);
+        let mut app = TrackedApp::new(
+            "fish".to_string(),
+            "https://github.com/fish-shell/fish-shell".to_string(),
+            None,
+        );
+        app.release_notes = Some("Release notes".to_string());
+        app.latest_version = Some("4.10.0".to_string());
+        app.project_description = Some("Description".to_string());
+        app.installation_method = Some("Homebrew".to_string());
+        catalog.apps.push(app);
+        save_config(&config_path, &config_from_catalog(&catalog)).unwrap();
+        save_app_data(&metadata_path, &app_data_from_catalog(&catalog)).unwrap();
+
+        let config_text = fs::read_to_string(&config_path).unwrap();
+        assert!(config_text.contains("[[apps]]"));
+        assert!(config_text.contains("github_token"));
+        assert!(config_text.contains("left_panel_percent"));
+        assert!(!config_text.contains("releaseNotes"));
+        assert!(!config_text.contains("latestVersion"));
+        assert!(!config_text.contains("projectDescription"));
+        assert!(!config_text.contains("installationMethod"));
+        let metadata_text = fs::read_to_string(&metadata_path).unwrap();
+        assert!(metadata_text.contains("[[apps]]"));
+        assert!(metadata_text.contains("releaseNotes"));
+        assert!(metadata_text.contains("latestVersion"));
+        assert!(!metadata_text.contains("github_token"));
+
+        let config = read_projection::<ConfigFile>(&config_path).unwrap();
+        let data = read_projection::<AppData>(&metadata_path).unwrap();
+        let merged = merge_storage(config, data);
+        assert_eq!(merged.github_token.as_deref(), Some("test-token"));
+        assert_eq!(merged.left_panel_percent, Some(40));
+        assert_eq!(merged.apps.len(), 1);
+        assert_eq!(
+            merged.apps[0].release_notes.as_deref(),
+            Some("Release notes")
+        );
         fs::remove_dir_all(directory).ok();
     }
 

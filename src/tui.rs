@@ -8,7 +8,8 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, Clear as ClearScreen, ClearType, EnterAlternateScreen,
+    LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -31,8 +32,13 @@ pub fn run() -> Result<(), String> {
     let mut app = TuiApp::new()?;
     enable_raw_mode().map_err(|error| format!("Could not enable raw mode: {error}"))?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
-        .map_err(|error| format!("Could not enter the alternate screen: {error}"))?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        ClearScreen(ClearType::All),
+        EnableMouseCapture
+    )
+    .map_err(|error| format!("Could not enter the alternate screen: {error}"))?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)
         .map_err(|error| format!("Could not initialize the terminal: {error}"))?;
@@ -1587,13 +1593,18 @@ fn app_row(
     let arrow = ljust("->", 3);
     let latest = ljust(&latest_label(app), latest_width);
     let version_block_width = current_width + 1 + 3 + latest_width;
-    let name = ljust(&app.name, width.saturating_sub(version_block_width));
+    let display_name = if app.update_available() {
+        format!("* {}", app.name)
+    } else {
+        app.name.clone()
+    };
+    let name = ljust(&display_name, width.saturating_sub(version_block_width));
+    let status_style = version_style(app);
     let name_style = if app.disabled {
         Style::default().fg(Color::DarkGray)
     } else {
-        Style::default()
+        status_style
     };
-    let status_style = version_style(app);
     Line::from(vec![
         Span::styled(name, name_style),
         Span::styled(current, status_style),
@@ -1605,9 +1616,6 @@ fn app_row(
 
 fn latest_label(app: &TrackedApp) -> String {
     let mut latest = app.latest_version.as_deref().unwrap_or("?").to_string();
-    if app.update_available() {
-        latest.push_str(" [update]");
-    }
     if app.disabled {
         latest.push_str(" [disabled]");
     }
@@ -1983,6 +1991,7 @@ mod tests {
         assert!(!content.contains("Override:"));
         assert!(content.contains("[overview]"));
         assert!(content.contains("[release notes]"));
+        assert!(!content.contains("[update]"));
         assert!(content.contains("Details (J/K to scroll)"));
         assert!(!content.contains("[/]"));
         assert!(content.contains("•"));
@@ -2265,6 +2274,9 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
         assert_eq!(first_text.chars().count(), 60);
+        assert!(first_row.spans[0].content.starts_with("* "));
+        assert!(!first_row.spans[4].content.contains("[update]"));
+        assert!(!second_row.spans[0].content.starts_with("* "));
         assert_eq!(first_row.spans.len(), 5);
         assert_eq!(first_row.spans[1].content.chars().count(), 5);
         assert_eq!(first_row.spans[3].content.as_ref(), "-> ");

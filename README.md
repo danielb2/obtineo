@@ -12,8 +12,8 @@ by Obtainium and Updainium. It does not connect to or modify either project.
 - Automatic installed-version detection and manual overrides in the edit dialog.
 - macOS app-bundle detection using the same plist-based approach as Updainium.
 - Edit, delete, disable, and re-enable applications.
-- Updates sort first, apps sort alphabetically, and disabled apps sort last.
-  Version columns align to the window edge and use status colors.
+- Updates sort first and are marked with `*` plus status colors; apps sort
+  alphabetically, with disabled apps last. Version columns align to the window edge.
 - Update progress indication, persistent logs, and explicit confirmation.
 - A local TOML catalog and keyboard-driven Ratatui dialogs.
 
@@ -119,15 +119,16 @@ package manager is behind the latest GitHub release.
 On non-Windows platforms, Obtineo follows XDG base-directory conventions:
 
 ```text
-Config:    ~/.config/obtineo/config.toml
+Config:    ~/.config/obtineo/config.toml (tracked-app registry and settings)
+Metadata:  ~/.local/share/obtineo/metadata.toml (releaseNotes and runtime data)
 Downloads: ~/.local/share/obtineo/downloads
 Logs:      ~/.local/share/obtineo/logs/<app>/install.log
 ```
 
 `XDG_CONFIG_HOME` and `XDG_DATA_HOME` override the respective base directories.
 `OBTINEO_CONFIG_DIR` and `OBTINEO_DATA_DIR` provide explicit overrides, which
-are also useful for testing. Existing `catalog.json` files are migrated to
-`config.toml` automatically.
+are also useful for testing. Existing `catalog.json` files and combined
+`config.toml` catalogs are migrated automatically.
 
 ## CI and releases
 
