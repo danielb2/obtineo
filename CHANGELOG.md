@@ -2,6 +2,15 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.6.0 - 2026-12-28
+
+### Features
+- Offered an alternate package manager for updates when the detected manager is behind and another manager has the latest GitHub version.
+- Resized dashboard panels only from drags that begin on the divider, leaving content drags available for text selection.
+
+### Fixes
+- Parsed APK package versions from exact search results instead of mistaking license identifiers for versions.
+
 ## 0.5.1 - 2026-12-28
 
 ### Features
