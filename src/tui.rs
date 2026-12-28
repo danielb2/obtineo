@@ -1229,15 +1229,12 @@ impl TuiApp {
         match result {
             Ok(message) => match operation {
                 PendingOperation::Update => {
-                    if app.executable.is_some() {
-                        if let Ok(version) = actions::detect_installed_version(&mut app) {
-                            if let Some(target) = self.catalog.apps.get_mut(index) {
-                                target.detected_version = version;
-                                target.package_latest_version = app.package_latest_version.clone();
-                                target.installation_method = app.installation_method.clone();
-                                target.package_manager_versions =
-                                    app.package_manager_versions.clone();
-                            }
+                    if let Ok(version) = actions::detect_installed_version(&mut app) {
+                        if let Some(target) = self.catalog.apps.get_mut(index) {
+                            target.detected_version = version;
+                            target.package_latest_version = app.package_latest_version.clone();
+                            target.installation_method = app.installation_method.clone();
+                            target.package_manager_versions = app.package_manager_versions.clone();
                         }
                     }
                     let save_result = self.save_catalog();
@@ -1248,6 +1245,8 @@ impl TuiApp {
                     if actions::is_self_update(&app) {
                         self.restart_after_update = true;
                         self.should_quit = true;
+                    } else {
+                        self.start_check(vec![index]);
                     }
                 }
                 PendingOperation::Uninstall => {
@@ -3418,6 +3417,29 @@ mod tests {
             .status
             .as_deref()
             .is_some_and(|status| status.contains("already up to date")));
+    }
+
+    #[test]
+    fn successful_install_starts_a_version_check_without_cli_executable() {
+        let _env_guard = catalog::STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _storage = IsolatedStorage::new("post-install-version-check");
+        let mut tracked =
+            TrackedApp::new("Fovelle".to_string(), "not-a-github-url".to_string(), None);
+        tracked.preferred_installation_method = Some("GitHub release asset".to_string());
+        let mut catalog = Catalog::default();
+        catalog.apps.push(tracked);
+        let mut app = test_app(catalog);
+
+        app.finish_operation(
+            0,
+            PendingOperation::Update,
+            Ok("Installed application at /Applications/Fovelle.app.".to_string()),
+        );
+
+        assert!(app.check_receiver.is_some());
+        assert_eq!(app.status.as_deref(), Some("Checking for updates..."));
     }
 
     #[test]
