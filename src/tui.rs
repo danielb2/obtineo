@@ -150,6 +150,7 @@ struct TuiApp {
     catalog: Catalog,
     selected: usize,
     mode: Mode,
+    resizing_panels: bool,
     input: String,
     override_input: String,
     edit_executable_input: String,
@@ -175,6 +176,7 @@ impl TuiApp {
             catalog: catalog::load()?,
             selected: 0,
             mode: Mode::Normal,
+            resizing_panels: false,
             input: String::new(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -243,16 +245,17 @@ impl TuiApp {
         // Crossterm has already normalized mouse coordinates to zero-based values.
         let column = mouse.column;
         let row = mouse.row;
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.resizing_panels =
+                matches!(&self.mode, Mode::Normal) && on_panel_divider(list_area, column, row);
+        }
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left)
-                if matches!(&self.mode, Mode::Normal)
-                    && near_panel_divider(list_area, column, row) =>
+            MouseEventKind::Drag(MouseButton::Left)
+                if self.resizing_panels && matches!(&self.mode, Mode::Normal) =>
             {
                 self.resize_panels_from_mouse(terminal_area, column);
             }
-            MouseEventKind::Drag(MouseButton::Left) if matches!(&self.mode, Mode::Normal) => {
-                self.resize_panels_from_mouse(terminal_area, column);
-            }
+            MouseEventKind::Up(MouseButton::Left) => self.resizing_panels = false,
             MouseEventKind::Down(MouseButton::Left) if matches!(&self.mode, Mode::EditApp(_)) => {
                 let edit_index = match self.mode.clone() {
                     Mode::EditApp(index) => index,
@@ -1883,15 +1886,9 @@ fn dashboard_layout(area: Rect, left_percent: u16) -> (Rect, Rect, Rect, Rect) {
     (vertical[0], body[0], body[2], vertical[2])
 }
 
-fn near_panel_divider(list_area: Rect, column: u16, row: u16) -> bool {
+fn on_panel_divider(list_area: Rect, column: u16, row: u16) -> bool {
     let divider_x = list_area.x.saturating_add(list_area.width);
-    let divider = Rect::new(
-        divider_x.saturating_sub(1),
-        list_area.y,
-        3,
-        list_area.height,
-    );
-    rect_contains(divider, column, row)
+    column == divider_x && row >= list_area.y && row < list_area.y.saturating_add(list_area.height)
 }
 
 fn panel_percent_from_mouse(list_area: Rect, details_area: Rect, column: u16) -> u16 {
@@ -2512,6 +2509,7 @@ mod tests {
             catalog: Catalog::default(),
             selected: 0,
             mode: Mode::Normal,
+            resizing_panels: false,
             input: String::new(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -2563,6 +2561,7 @@ mod tests {
             catalog,
             selected: 0,
             mode: Mode::Normal,
+            resizing_panels: false,
             input: String::new(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -2643,6 +2642,7 @@ mod tests {
             catalog,
             selected: 0,
             mode: Mode::Normal,
+            resizing_panels: false,
             input: String::new(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -2788,6 +2788,7 @@ mod tests {
             catalog: Catalog::default(),
             selected: 0,
             mode: Mode::Normal,
+            resizing_panels: false,
             input: String::new(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -2983,6 +2984,7 @@ mod tests {
             catalog,
             selected: 0,
             mode: Mode::Normal,
+            resizing_panels: false,
             input: String::new(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -3226,6 +3228,7 @@ mod tests {
             catalog,
             selected: 0,
             mode: Mode::ConfirmUpdate(0),
+            resizing_panels: false,
             input: String::new(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -3323,6 +3326,7 @@ mod tests {
             catalog: Catalog::default(),
             selected: 0,
             mode: Mode::LogView,
+            resizing_panels: false,
             input: String::new(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -3359,6 +3363,7 @@ mod tests {
             catalog,
             selected: 0,
             mode: Mode::RootPassword(0, PendingOperation::Update),
+            resizing_panels: false,
             input: "secret".to_string(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -3399,6 +3404,7 @@ mod tests {
             catalog: Catalog::default(),
             selected: 0,
             mode: Mode::Normal,
+            resizing_panels: false,
             input: String::new(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -3429,6 +3435,10 @@ mod tests {
 
     #[test]
     fn vim_and_arrow_keys_navigate_apps() {
+        let _env_guard = catalog::STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _storage = IsolatedStorage::new("panel-resize");
         let mut catalog = Catalog::default();
         catalog.left_panel_percent = Some(55);
         catalog
@@ -3441,6 +3451,7 @@ mod tests {
             catalog,
             selected: 0,
             mode: Mode::Normal,
+            resizing_panels: false,
             input: String::new(),
             override_input: String::new(),
             edit_executable_input: String::new(),
@@ -3492,8 +3503,8 @@ mod tests {
         assert_eq!(app.selected, 1);
         app.handle_mouse(
             MouseEvent {
-                kind: MouseEventKind::Up(MouseButton::Left),
-                column: 3,
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 80,
                 row: 5,
                 modifiers: KeyModifiers::NONE,
             },
@@ -3502,18 +3513,63 @@ mod tests {
         assert_eq!(app.catalog.left_panel_percent, Some(55));
         app.handle_mouse(
             MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 3,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert_eq!(app.catalog.left_panel_percent, Some(55));
+        let (_, list_area, _, _) = dashboard_layout(terminal_area, app.left_panel_percent());
+        let divider_column = list_area.x + list_area.width;
+        app.handle_mouse(
+            MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: 75,
-                row: 4,
+                column: divider_column,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert_eq!(app.catalog.left_panel_percent, Some(55));
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 65,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert_eq!(app.catalog.left_panel_percent, Some(65));
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 65,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        let (_, _, details_area, _) = dashboard_layout(terminal_area, app.left_panel_percent());
+        let release_notes_tab = details_tab_rects(details_area)[1];
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: release_notes_tab.x + release_notes_tab.width / 2,
+                row: release_notes_tab.y,
                 modifiers: KeyModifiers::NONE,
             },
             terminal_area,
         );
         assert_eq!(app.details_tab, DetailsTab::ReleaseNotes);
+        let (_, _, details_area, _) = dashboard_layout(terminal_area, app.left_panel_percent());
+        let details_column = details_area.x + 2;
         app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::ScrollDown,
-                column: 60,
+                column: details_column,
                 row: 10,
                 modifiers: KeyModifiers::NONE,
             },
@@ -3523,7 +3579,7 @@ mod tests {
         app.handle_mouse(
             MouseEvent {
                 kind: MouseEventKind::ScrollUp,
-                column: 60,
+                column: details_column,
                 row: 10,
                 modifiers: KeyModifiers::NONE,
             },
@@ -3537,6 +3593,7 @@ mod tests {
             catalog,
             selected: 0,
             mode: Mode::Normal,
+            resizing_panels: false,
             input: String::new(),
             override_input: String::new(),
             edit_executable_input: String::new(),

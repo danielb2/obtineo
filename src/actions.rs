@@ -175,7 +175,7 @@ fn package_latest_commands(
     match manager {
         PackageManager::Homebrew => vec![("brew", package_args(&["info", "--json=v2"], name, &[]))],
         PackageManager::Apt => vec![("apt-cache", package_args(&["policy"], name, &[]))],
-        PackageManager::Apk => vec![("apk", package_args(&["list", "-v"], name, &[]))],
+        PackageManager::Apk => vec![("apk", package_args(&["search", "--exact"], name, &[]))],
         PackageManager::Mise => vec![("mise", package_args(&["latest"], name, &[]))],
         PackageManager::Asdf => vec![("asdf", package_args(&["latest"], name, &[]))],
         PackageManager::Pacman => vec![("pacman", package_args(&["-Si"], name, &[]))],
@@ -233,6 +233,12 @@ fn detect_package_latest(manager: PackageManager, name: &str) -> Option<String> 
                 if let Some(version) = homebrew_latest_version(&metadata) {
                     return Some(version);
                 }
+            }
+            continue;
+        }
+        if manager == PackageManager::Apk {
+            if let Some(version) = parse_apk_package_version(&stdout, name) {
+                return Some(version);
             }
             continue;
         }
@@ -440,10 +446,11 @@ fn detect_package_installation(app: &TrackedApp) -> Option<PackageInstallation> 
                 {
                     continue;
                 }
-                let version = if manager == PackageManager::Mise {
-                    parse_mise_current_version(&String::from_utf8_lossy(&output.stdout))
-                } else {
-                    parse_package_version(&output)
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let version = match manager {
+                    PackageManager::Mise => parse_mise_current_version(&stdout),
+                    PackageManager::Apk => parse_apk_package_version(&stdout, &name),
+                    _ => parse_package_version(&output),
                 };
                 let latest_version =
                     cached_package_latest(app).or_else(|| detect_package_latest(manager, &name));
@@ -494,6 +501,19 @@ fn parse_package_version(output: &Output) -> Option<String> {
             });
             (value.chars().any(|character| character.is_ascii_digit())).then(|| value.to_string())
         })
+    })
+}
+
+fn parse_apk_package_version(output: &str, package: &str) -> Option<String> {
+    let prefix = format!("{package}-");
+    output.lines().find_map(|line| {
+        let token = line.split_whitespace().next()?;
+        let version = token.strip_prefix(&prefix)?;
+        version
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_digit())
+            .then(|| version.to_string())
     })
 }
 
@@ -2126,6 +2146,17 @@ mod tests {
         });
         assert_eq!(homebrew_latest_version(&formula), Some("0.2.9".to_string()));
         assert_eq!(homebrew_latest_version(&cask), Some("1.4.2".to_string()));
+    }
+
+    #[test]
+    fn parses_apk_search_version_without_treating_license_as_version() {
+        let output = "fish-4.8.1-r1 - user-friendly command line shell (GPL-2.0-only)\n";
+        assert_eq!(
+            parse_apk_package_version(output, "fish"),
+            Some("4.8.1-r1".to_string())
+        );
+        assert_eq!(parse_apk_package_version("fish-dev-4.8.1-r1", "fish"), None);
+        assert_eq!(parse_apk_package_version("GPL-2.0-only", "fish"), None);
     }
 
     #[test]
