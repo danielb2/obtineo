@@ -1851,11 +1851,7 @@ fn app_row(
 }
 
 fn latest_label(app: &TrackedApp) -> String {
-    let mut latest = app.latest_version.as_deref().unwrap_or("?").to_string();
-    if app.disabled {
-        latest.push_str(" [disabled]");
-    }
-    latest
+    app.latest_version.as_deref().unwrap_or("?").to_string()
 }
 
 fn version_column_widths(apps: &[TrackedApp]) -> (usize, usize) {
@@ -1979,7 +1975,7 @@ fn version_style(app: &TrackedApp) -> Style {
             Style::default().fg(Color::Red)
         }
         (Some(_), Some(_)) => Style::default().fg(Color::Green),
-        _ => Style::default().fg(Color::DarkGray),
+        _ => Style::default().fg(Color::Gray),
     }
 }
 
@@ -2669,6 +2665,27 @@ mod tests {
         assert_eq!(version_style(&app).fg, Some(Color::Red));
         app.disabled = true;
         assert_eq!(version_style(&app).fg, Some(Color::DarkGray));
+    }
+
+    #[test]
+    fn unknown_versions_are_light_gray_and_disabled_stays_dark_gray() {
+        let mut app = TrackedApp::new(
+            "repo".to_string(),
+            "https://github.com/owner/repo".to_string(),
+            None,
+        );
+        app.latest_version = Some("1.0".to_string());
+        assert_eq!(version_style(&app).fg, Some(Color::Gray));
+
+        app.installed_version = Some("1.0".to_string());
+        app.latest_version = None;
+        assert_eq!(version_style(&app).fg, Some(Color::Gray));
+        assert_eq!(latest_label(&app), "?");
+
+        app.latest_version = Some("1.0".to_string());
+        app.disabled = true;
+        assert_eq!(version_style(&app).fg, Some(Color::DarkGray));
+        assert_eq!(latest_label(&app), "1.0");
     }
 
     #[test]
