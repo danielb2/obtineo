@@ -2023,6 +2023,27 @@ fn install_binary(path: &Path, app: &TrackedApp) -> Result<PathBuf, String> {
     install_binary_as(path, file_name)
 }
 
+pub fn is_self_update(app: &TrackedApp) -> bool {
+    let Ok(current_executable) = std::env::current_exe() else {
+        return false;
+    };
+    app_executable_matches(app, &current_executable)
+}
+
+fn app_executable_matches(app: &TrackedApp, current_executable: &Path) -> bool {
+    let app_executable = app.executable.as_deref().unwrap_or(&app.name);
+    let Some(app_name) = Path::new(app_executable)
+        .file_stem()
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    current_executable
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(app_name))
+}
+
 fn make_executable(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -2156,6 +2177,26 @@ mod tests {
         );
         assert_eq!(parse_apk_package_version("fish-dev-4.8.1-r1", "fish"), None);
         assert_eq!(parse_apk_package_version("GPL-2.0-only", "fish"), None);
+    }
+
+    #[test]
+    fn recognizes_updates_to_the_running_executable() {
+        let mut app = TrackedApp::new(
+            "obtineo".to_string(),
+            "https://github.com/danielb2/obtineo".to_string(),
+            None,
+        );
+        app.executable = Some("obtineo".to_string());
+        assert!(app_executable_matches(
+            &app,
+            Path::new("/home/user/.local/bin/obtineo")
+        ));
+
+        app.executable = Some("fish".to_string());
+        assert!(!app_executable_matches(
+            &app,
+            Path::new("/home/user/.local/bin/obtineo")
+        ));
     }
 
     #[test]

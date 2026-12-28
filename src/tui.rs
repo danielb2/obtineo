@@ -52,7 +52,37 @@ pub fn run() -> Result<(), String> {
         LeaveAlternateScreen
     );
     let _ = terminal.show_cursor();
-    result
+    result.and_then(|()| {
+        if app.restart_after_update {
+            restart_updated_process()?;
+        }
+        Ok(())
+    })
+}
+
+fn restart_updated_process() -> Result<(), String> {
+    let mut arguments = std::env::args_os();
+    let executable = arguments
+        .next()
+        .ok_or_else(|| "Could not determine Obtineo's executable path.".to_string())?;
+    let arguments: Vec<_> = arguments.collect();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(executable)
+            .args(arguments)
+            .exec();
+        Err(format!("Could not restart Obtineo: {error}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::Command::new(executable)
+            .args(arguments)
+            .spawn()
+            .map_err(|error| format!("Could not restart Obtineo: {error}"))?;
+        Ok(())
+    }
 }
 
 fn run_loop(
@@ -163,6 +193,7 @@ struct TuiApp {
     log_scroll: u16,
     status: Option<String>,
     should_quit: bool,
+    restart_after_update: bool,
     operation_receiver: Option<mpsc::Receiver<OperationMessage>>,
     operation_cancel: Arc<AtomicBool>,
     operation_progress: Option<actions::Progress>,
@@ -189,6 +220,7 @@ impl TuiApp {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -1192,6 +1224,10 @@ impl TuiApp {
                         Ok(()) => message,
                         Err(error) => format!("{message}; {error}"),
                     });
+                    if actions::is_self_update(&app) {
+                        self.restart_after_update = true;
+                        self.should_quit = true;
+                    }
                 }
                 PendingOperation::Uninstall => {
                     if let Some(target) = self.catalog.apps.get_mut(index) {
@@ -2565,6 +2601,7 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -2617,6 +2654,7 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -2698,6 +2736,7 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -2844,6 +2883,7 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -3040,6 +3080,7 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -3319,6 +3360,7 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -3417,6 +3459,7 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -3454,6 +3497,7 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -3495,6 +3539,7 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -3542,6 +3587,7 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -3684,6 +3730,7 @@ mod tests {
             log_scroll: 0,
             status: None,
             should_quit: false,
+            restart_after_update: false,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
