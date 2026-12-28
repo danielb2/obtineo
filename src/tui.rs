@@ -2206,13 +2206,7 @@ fn update_readiness(app: &TrackedApp) -> Result<(), String> {
         .or(app.installation_method.as_deref());
     let package_manager = selected_method
         .is_some_and(|method| method != "GitHub release asset" && method != "unknown");
-    let installed = if package_manager {
-        app.detected_version
-            .as_deref()
-            .or_else(|| app.effective_installed_version())
-    } else {
-        app.effective_installed_version()
-    };
+    let installed = app.effective_installed_version();
     let (Some(installed), Some(latest)) = (installed, Some(latest)) else {
         return Ok(());
     };
@@ -3030,6 +3024,7 @@ mod tests {
         assert!(error.contains("Homebrew has 1.0"));
         assert!(error.contains("may not have caught up"));
 
+        app.installed_version = None;
         app.detected_version = Some("v2.0".to_string());
         let error = update_readiness(&app).unwrap_err();
         assert!(error.contains("already up to date"));
@@ -3042,6 +3037,23 @@ mod tests {
         app.detected_version = Some("3.0".to_string());
         let error = update_readiness(&app).unwrap_err();
         assert!(error.contains("newer than the latest GitHub release"));
+    }
+
+    #[test]
+    fn update_readiness_honors_manual_version_override_over_detected_version() {
+        let mut app = TrackedApp::new(
+            "fish-shell".to_string(),
+            "https://github.com/fish-shell/fish-shell".to_string(),
+            Some("4.10.0".to_string()),
+        );
+        app.latest_version = Some("4.10.0".to_string());
+        app.installation_method = Some("Homebrew".to_string());
+        app.detected_version = Some("9380".to_string());
+
+        let error = update_readiness(&app).unwrap_err();
+
+        assert!(error.contains("already up to date"));
+        assert!(!error.contains("9380 > 4.10.0"));
     }
 
     #[test]
