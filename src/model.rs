@@ -12,6 +12,13 @@ pub fn default_version_flag() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct PackageManagerVersion {
+    pub manager: String,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct TrackedApp {
     pub id: String,
     pub name: String,
@@ -29,6 +36,14 @@ pub struct TrackedApp {
     pub package_latest_version: Option<String>,
     #[serde(default)]
     pub installation_method: Option<String>,
+    /// User-selected installation method for both install and update.
+    #[serde(default)]
+    pub preferred_installation_method: Option<String>,
+    /// Package name override used by the selected package manager.
+    #[serde(default)]
+    pub package_name: Option<String>,
+    #[serde(default)]
+    pub package_manager_versions: Vec<PackageManagerVersion>,
     #[serde(default)]
     pub release_notes: Option<String>,
     #[serde(default)]
@@ -55,6 +70,9 @@ impl TrackedApp {
             detected_version: None,
             package_latest_version: None,
             installation_method: None,
+            preferred_installation_method: None,
+            package_name: None,
+            package_manager_versions: Vec::new(),
             release_notes: None,
             project_description: None,
             disabled: false,

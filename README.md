@@ -38,7 +38,7 @@ Press `?` at any time for the shortcut list. The top bar also shows `| ? for hel
 
 - `[q]uit`: quit
 - `[a]dd`: open the add-application dialog
-- `[e]dit`: edit URL, executable, version flag, and installed-version override separately
+- `[e]dit`: edit URL, executable, version flag, installed-version override, installation method, and package-name override separately
 - `[U]ninstall`: uninstall the selected software after confirmation (keeps it tracked)
 - `[u]pdate`: update after confirmation
 - `[x] delete` or Delete: delete the app from Obtineo after confirmation
@@ -77,10 +77,13 @@ Known conventions are inferred from the repository URL. Fish uses `fish
 repository name as the executable and `--version` as the version flag. Press `e` to
 override these settings later.
 
-The edit dialog has separate repository URL, executable, version-flag, and
-installed-version override fields. Leave the override empty to use the
-automatically detected version again. The dashboard shows one effective
-**Installed** value.
+The edit dialog has separate repository URL, executable, version-flag,
+installed-version override, installation-method, and package-name override
+fields. Leave the version override empty to use the automatically detected
+version again. Choose `auto`, `GitHub release asset`, or a package manager on
+PATH for both installation and updates. The package-name override applies only
+to the selected manager (for example, `fish-shell` can use Homebrew package
+`fish`). The dashboard shows one effective **Installed** value.
 
 ## Installed-version detection
 
@@ -95,7 +98,9 @@ Obtineo also detects installations through Homebrew, apt, apk, mise, asdf,
 pacman, dnf, nix, winget, and choco, using executable and repository names as
 package-name candidates. When a manager installation is found, updates use that
 manager’s native upgrade command. Otherwise, Obtineo downloads the selected
-GitHub release asset. The detected method is shown as `installation` in Overview.
+GitHub release asset. The detected or explicitly selected method is shown as
+`installation` in Overview, together with the latest version reported by every
+supported manager present on `PATH`; missing managers are skipped silently.
 
 ## Update behavior
 
@@ -112,9 +117,12 @@ hourly limit; without any token, requests remain unauthenticated. Press `r`
 after saving to refresh all enabled applications.
 
 After confirmation, Obtineo displays staged download, extraction, and installation
-progress and installs the asset instead of merely opening it. Package-manager updates
-use their native upgrade commands. Root-required package managers and installers open
-a centered, masked password modal and authenticate with `sudo -S`. Existing downloads
+progress and installs the asset instead of merely opening it. When no installation
+is detected and a package manager reports the package as available, Obtineo asks
+whether to use that manager or a GitHub release asset. Fresh package-manager
+installs use native install commands; upgrades use native upgrade commands.
+Root-required package managers and installers open a centered, masked password
+modal and authenticate with `sudo -S`. Existing downloads
 are reused from the cache instead of being downloaded again. Supported handlers
 include macOS DMG/PKG/app
 archives, Windows MSI/EXE installers, Linux DEB/RPM/AppImage packages, and
@@ -147,8 +155,10 @@ Logs:      ~/.local/share/obtineo/logs/obtineo.log (top-level activity)
 
 `XDG_CONFIG_HOME` and `XDG_DATA_HOME` override the respective base directories.
 `OBTINEO_CONFIG_DIR` and `OBTINEO_DATA_DIR` provide explicit overrides, which
-are also useful for testing. Existing `catalog.json` files and combined
-`config.toml` catalogs are migrated automatically.
+are also useful for testing. A completely fresh installation seeds `config.toml`
+and `metadata.toml` with Obtineo itself; existing catalogs are left unchanged.
+Existing `catalog.json` files and combined `config.toml` catalogs are migrated
+automatically. Legacy epoch-prefixed log timestamps are migrated to local time.
 
 ## CI and releases
 

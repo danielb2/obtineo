@@ -1,5 +1,5 @@
 use crate::catalog;
-use crate::model::{is_newer, TrackedApp};
+use crate::model::{is_newer, PackageManagerVersion, TrackedApp};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::fs::{self, File};
@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PackageManager {
+pub enum PackageManager {
     Homebrew,
     Apt,
     Apk,
@@ -26,7 +26,7 @@ enum PackageManager {
 }
 
 impl PackageManager {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Homebrew => "Homebrew",
             Self::Apt => "apt",
@@ -40,6 +40,31 @@ impl PackageManager {
             Self::Choco => "choco",
         }
     }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        all_package_managers()
+            .into_iter()
+            .find(|manager| manager.label().eq_ignore_ascii_case(label.trim()))
+    }
+
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Homebrew => "brew",
+            Self::Apt => "apt-get",
+            Self::Apk => "apk",
+            Self::Mise => "mise",
+            Self::Asdf => "asdf",
+            Self::Pacman => "pacman",
+            Self::Dnf => "dnf",
+            Self::Nix => "nix-env",
+            Self::Winget => "winget",
+            Self::Choco => "choco",
+        }
+    }
+
+    pub fn is_available_in_path(self) -> bool {
+        executable_in_path(self.program())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +73,7 @@ struct PackageInstallation {
     name: String,
     version: Option<String>,
     latest_version: Option<String>,
+    install: bool,
 }
 
 fn package_names(app: &TrackedApp) -> Vec<String> {
@@ -76,6 +102,28 @@ fn package_names(app: &TrackedApp) -> Vec<String> {
     push(&app.name);
     push(repository);
     names
+}
+
+fn executable_in_path(program: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    executable_in_path_from(program, &paths)
+}
+
+#[cfg(not(windows))]
+fn executable_in_path_from(program: &str, paths: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(paths).any(|directory| is_executable_file(&directory.join(program)))
+}
+
+#[cfg(windows)]
+fn executable_in_path_from(program: &str, paths: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(paths).any(|directory| {
+        is_executable_file(&directory.join(program))
+            || ["exe", "cmd", "bat"]
+                .iter()
+                .any(|extension| directory.join(format!("{program}.{extension}")).is_file())
+    })
 }
 
 fn package_args(prefix: &[&str], name: &str, suffix: &[&str]) -> Vec<String> {
@@ -145,16 +193,29 @@ fn package_latest_commands(
 }
 
 fn homebrew_latest_version(metadata: &Value) -> Option<String> {
-    let formula = metadata.as_array()?.first()?;
-    formula
+    let package = metadata
+        .get("formulae")
+        .and_then(Value::as_array)
+        .and_then(|packages| packages.first())
+        .or_else(|| {
+            metadata
+                .get("casks")
+                .and_then(Value::as_array)
+                .and_then(|packages| packages.first())
+        })
+        .or_else(|| metadata.as_array().and_then(|packages| packages.first()))?;
+    package
         .get("versions")
         .and_then(|versions| versions.get("stable"))
         .and_then(Value::as_str)
-        .or_else(|| formula.get("version").and_then(Value::as_str))
+        .or_else(|| package.get("version").and_then(Value::as_str))
         .map(str::to_string)
 }
 
 fn detect_package_latest(manager: PackageManager, name: &str) -> Option<String> {
+    if !manager.is_available_in_path() {
+        return None;
+    }
     for (program, args) in package_latest_commands(manager, name) {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let Ok(output) = run_command_quiet(program, &args, true) else {
@@ -180,6 +241,21 @@ fn detect_package_latest(manager: PackageManager, name: &str) -> Option<String> 
         }
     }
     None
+}
+
+fn all_package_managers() -> Vec<PackageManager> {
+    vec![
+        PackageManager::Homebrew,
+        PackageManager::Apt,
+        PackageManager::Apk,
+        PackageManager::Mise,
+        PackageManager::Asdf,
+        PackageManager::Pacman,
+        PackageManager::Dnf,
+        PackageManager::Nix,
+        PackageManager::Winget,
+        PackageManager::Choco,
+    ]
 }
 
 fn package_managers_for_platform() -> Vec<PackageManager> {
@@ -222,7 +298,31 @@ fn package_managers_for_platform() -> Vec<PackageManager> {
 }
 
 fn package_managers_for_app(app: &TrackedApp) -> Vec<PackageManager> {
-    let mut managers = package_managers_for_platform();
+    if let Some(method) = app.preferred_installation_method.as_deref() {
+        if method.eq_ignore_ascii_case("auto") {
+            // Treat an explicitly persisted auto value like an unset preference.
+        } else if method.eq_ignore_ascii_case("GitHub release asset") {
+            return Vec::new();
+        } else {
+            return PackageManager::from_label(method).into_iter().collect();
+        }
+    }
+
+    // A saved GitHub asset method is an explicit fallback, not a request to
+    // probe every package manager again. An explicit package-manager preference
+    // above still takes precedence.
+    if app
+        .installation_method
+        .as_deref()
+        .is_some_and(|method| method.eq_ignore_ascii_case("GitHub release asset"))
+    {
+        return Vec::new();
+    }
+
+    let mut managers: Vec<PackageManager> = package_managers_for_platform()
+        .into_iter()
+        .filter(|manager| manager.is_available_in_path())
+        .collect();
     if let Some(method) = app.installation_method.as_deref() {
         if let Some(index) = managers
             .iter()
@@ -235,6 +335,82 @@ fn package_managers_for_app(app: &TrackedApp) -> Vec<PackageManager> {
     managers
 }
 
+fn available_package_managers_from(paths: &std::ffi::OsStr) -> Vec<PackageManager> {
+    all_package_managers()
+        .into_iter()
+        .filter(|manager| executable_in_path_from(manager.program(), paths))
+        .collect()
+}
+
+pub fn available_package_managers() -> Vec<PackageManager> {
+    std::env::var_os("PATH")
+        .map(|paths| available_package_managers_from(&paths))
+        .unwrap_or_default()
+}
+
+pub fn installation_method_choices() -> Vec<String> {
+    let mut choices = vec!["auto".to_string(), "GitHub release asset".to_string()];
+    choices.extend(
+        available_package_managers()
+            .into_iter()
+            .map(|manager| manager.label().to_string()),
+    );
+    choices
+}
+
+pub fn normalize_installation_method(value: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    if value.eq_ignore_ascii_case("github")
+        || value.eq_ignore_ascii_case("github release asset")
+        || value.eq_ignore_ascii_case("release asset")
+    {
+        return Ok(Some("GitHub release asset".to_string()));
+    }
+    if let Some(manager) = PackageManager::from_label(value) {
+        return Ok(Some(manager.label().to_string()));
+    }
+    Err(format!(
+        "Unknown installation method '{value}'. Use auto, GitHub release asset, or an available package manager."
+    ))
+}
+
+fn package_names_for_manager(app: &TrackedApp, manager: PackageManager) -> Vec<String> {
+    let selected_method = app
+        .preferred_installation_method
+        .as_deref()
+        .filter(|method| !method.eq_ignore_ascii_case("auto"))
+        .or(app.installation_method.as_deref());
+    if selected_method.is_some_and(|method| method.eq_ignore_ascii_case(manager.label())) {
+        if let Some(name) = app
+            .package_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            return vec![name.to_string()];
+        }
+    }
+    package_names(app)
+}
+
+pub fn package_manager_versions(app: &TrackedApp) -> Vec<PackageManagerVersion> {
+    available_package_managers()
+        .into_iter()
+        .map(|manager| {
+            let version = package_names_for_manager(app, manager)
+                .iter()
+                .find_map(|name| detect_package_latest(manager, name));
+            PackageManagerVersion {
+                manager: manager.label().to_string(),
+                version,
+            }
+        })
+        .collect()
+}
+
 fn cached_package_latest(app: &TrackedApp) -> Option<String> {
     let cached = app.package_latest_version.as_deref()?;
     let github_latest = app.latest_version.as_deref()?;
@@ -243,8 +419,11 @@ fn cached_package_latest(app: &TrackedApp) -> Option<String> {
 
 fn detect_package_installation(app: &TrackedApp) -> Option<PackageInstallation> {
     let managers = package_managers_for_app(app);
-    for name in package_names(app) {
-        for manager in managers.iter().copied() {
+    for manager in managers.iter().copied() {
+        if !manager.is_available_in_path() {
+            continue;
+        }
+        for name in package_names_for_manager(app, manager) {
             for (program, args) in package_detect_commands(manager, &name) {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 let Ok(output) = run_command_quiet(program, &args, false) else {
@@ -273,11 +452,36 @@ fn detect_package_installation(app: &TrackedApp) -> Option<PackageInstallation> 
                     latest_version,
                     name,
                     version,
+                    install: false,
                 });
             }
         }
     }
     None
+}
+
+fn preferred_package_installation(app: &TrackedApp) -> Option<PackageInstallation> {
+    let method = app.preferred_installation_method.as_deref()?;
+    if method.eq_ignore_ascii_case("auto") || method.eq_ignore_ascii_case("GitHub release asset") {
+        return None;
+    }
+    let manager = PackageManager::from_label(method)?;
+    if !manager.is_available_in_path() {
+        return None;
+    }
+    let name = package_names_for_manager(app, manager).into_iter().next()?;
+    let latest_version = app
+        .package_manager_versions
+        .iter()
+        .find(|entry| entry.manager.eq_ignore_ascii_case(manager.label()))
+        .and_then(|entry| entry.version.clone());
+    Some(PackageInstallation {
+        manager,
+        name,
+        version: None,
+        latest_version,
+        install: true,
+    })
 }
 
 fn parse_package_version(output: &Output) -> Option<String> {
@@ -382,6 +586,46 @@ fn package_update_command(
     }
 }
 
+fn package_install_command(
+    manager: PackageManager,
+    name: &str,
+) -> (&'static str, Vec<String>, bool) {
+    match manager {
+        PackageManager::Homebrew => ("brew", package_args(&["install"], name, &[]), false),
+        PackageManager::Apt => ("apt-get", package_args(&["install", "-y"], name, &[]), true),
+        PackageManager::Apk => ("apk", package_args(&["add"], name, &[]), true),
+        PackageManager::Mise => (
+            "mise",
+            package_args(&["use"], &format!("{name}@latest"), &[]),
+            false,
+        ),
+        PackageManager::Asdf => ("asdf", package_args(&["install"], name, &["latest"]), false),
+        PackageManager::Pacman => (
+            "pacman",
+            package_args(&["-S", "--noconfirm"], name, &[]),
+            true,
+        ),
+        PackageManager::Dnf => ("dnf", package_args(&["install", "-y"], name, &[]), true),
+        PackageManager::Nix => ("nix-env", package_args(&["-i"], name, &[]), false),
+        PackageManager::Winget => (
+            "winget",
+            package_args(&["install", "--id"], name, &["--exact", "--silent"]),
+            false,
+        ),
+        PackageManager::Choco => ("choco", package_args(&["install"], name, &["-y"]), false),
+    }
+}
+
+fn package_operation_command(
+    installation: &PackageInstallation,
+) -> (&'static str, Vec<String>, bool) {
+    if installation.install {
+        package_install_command(installation.manager, &installation.name)
+    } else {
+        package_update_command(installation.manager, &installation.name)
+    }
+}
+
 fn package_uninstall_command(
     manager: PackageManager,
     name: &str,
@@ -422,8 +666,7 @@ fn update_with_package_manager<F>(
 where
     F: FnMut(Progress),
 {
-    let (program, args, privileged) =
-        package_update_command(installation.manager, &installation.name);
+    let (program, args, privileged) = package_operation_command(installation);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     on_progress(Progress::Installing);
     if privileged {
@@ -436,7 +679,12 @@ where
         verify_mise_update(installation)?;
     }
     Ok(format!(
-        "Updated {} with {}.",
+        "{} {} with {}.",
+        if installation.install {
+            "Installed"
+        } else {
+            "Updated"
+        },
         installation.name,
         installation.manager.label()
     ))
@@ -482,6 +730,14 @@ where
 }
 
 pub fn detect_installed_version(app: &mut TrackedApp) -> Result<Option<String>, String> {
+    let result = detect_installed_version_inner(app);
+    // Cache the latest version for every manager that is actually on PATH.
+    // Missing managers are skipped by detect_package_latest without logging.
+    app.package_manager_versions = package_manager_versions(app);
+    result
+}
+
+fn detect_installed_version_inner(app: &mut TrackedApp) -> Result<Option<String>, String> {
     if let Some(installation) = detect_package_installation(app) {
         app.installation_method = Some(installation.manager.label().to_string());
         app.package_latest_version = installation.latest_version.clone();
@@ -920,7 +1176,12 @@ fn is_safe_component(value: &str) -> bool {
 }
 
 fn operation_requires_root(app: &TrackedApp) -> bool {
-    if let Some(method) = app.installation_method.as_deref() {
+    let method = app
+        .preferred_installation_method
+        .as_deref()
+        .filter(|method| !method.eq_ignore_ascii_case("auto"))
+        .or(app.installation_method.as_deref());
+    if let Some(method) = method {
         if matches!(method, "apt" | "apk" | "pacman" | "dnf") {
             return true;
         }
@@ -957,6 +1218,9 @@ where
     F: FnMut(Progress),
 {
     if let Some(installation) = detect_package_installation(app) {
+        return update_with_package_manager(&installation, on_progress);
+    }
+    if let Some(installation) = preferred_package_installation(app) {
         return update_with_package_manager(&installation, on_progress);
     }
 
@@ -1201,10 +1465,19 @@ where
     });
     if let Ok(metadata) = fs::metadata(&path) {
         if metadata.is_file() && metadata.len() > 0 {
-            let size = metadata.len();
-            on_progress(size, Some(size));
-            log_event(&format!("Using cached download {}.", path.display()));
-            return Ok(path);
+            if cached_download_is_valid(&path) {
+                let size = metadata.len();
+                on_progress(size, Some(size));
+                log_event(&format!("Using cached download {}.", path.display()));
+                return Ok(path);
+            }
+            log_event(&format!(
+                "Discarding invalid cached download {}.",
+                path.display()
+            ));
+            fs::remove_file(&path).map_err(|error| {
+                format!("Could not remove invalid cache {}: {error}", path.display())
+            })?;
         }
     }
     log_event(&format!("Downloading {url} to {}.", path.display()));
@@ -1221,31 +1494,78 @@ where
         .and_then(|value| value.parse::<u64>().ok());
     on_progress(0, total);
     let mut reader = response.into_reader();
-    let mut file = File::create(&path)
-        .map_err(|error| format!("Could not create {}: {error}", path.display()))?;
-    let mut buffer = [0u8; 64 * 1024];
-    let mut downloaded = 0u64;
-    loop {
-        if cancellation_requested() {
-            return Err("Update cancelled.".to_string());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let partial_path = directory.join(format!(
+        ".{safe_name}.{}.{nanos}.partial",
+        std::process::id()
+    ));
+    let download_result = (|| {
+        let mut file = File::create(&partial_path)
+            .map_err(|error| format!("Could not create {}: {error}", partial_path.display()))?;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut downloaded = 0u64;
+        loop {
+            if cancellation_requested() {
+                return Err("Update cancelled.".to_string());
+            }
+            let count = reader
+                .read(&mut buffer)
+                .map_err(|error| format!("Could not download {url}: {error}"))?;
+            if count == 0 {
+                break;
+            }
+            file.write_all(&buffer[..count])
+                .map_err(|error| format!("Could not save {}: {error}", partial_path.display()))?;
+            downloaded += count as u64;
+            on_progress(downloaded, total);
         }
-        let count = reader
-            .read(&mut buffer)
-            .map_err(|error| format!("Could not download {url}: {error}"))?;
-        if count == 0 {
-            break;
+        if total.is_some_and(|expected| expected != downloaded) {
+            return Err(format!(
+                "Download was incomplete: received {downloaded} of {} bytes.",
+                total.unwrap_or_default()
+            ));
         }
-        file.write_all(&buffer[..count])
-            .map_err(|error| format!("Could not save {}: {error}", path.display()))?;
-        downloaded += count as u64;
-        on_progress(downloaded, total);
-    }
+        file.sync_all()
+            .map_err(|error| format!("Could not flush {}: {error}", partial_path.display()))?;
+        drop(file);
+        fs::rename(&partial_path, &path)
+            .map_err(|error| format!("Could not finalize download {}: {error}", path.display()))?;
+        Ok(downloaded)
+    })();
+    let downloaded = match download_result {
+        Ok(downloaded) => downloaded,
+        Err(error) => {
+            let _ = fs::remove_file(&partial_path);
+            return Err(error);
+        }
+    };
     log_event(&format!(
         "Downloaded {} bytes to {}.",
         downloaded,
         path.display()
     ));
     Ok(path)
+}
+
+fn cached_download_is_valid(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !name.ends_with(".tar.gz") && !name.ends_with(".tgz") {
+        return true;
+    }
+    Command::new("tar")
+        .arg("-tzf")
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 fn install_asset_with_progress<F>(
@@ -1616,10 +1936,67 @@ fn install_binary_as(path: &Path, file_name: &str) -> Result<PathBuf, String> {
         fs::create_dir_all(parent)
             .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
-    fs::copy(path, &target)
-        .map_err(|error| format!("Could not install {}: {error}", target.display()))?;
-    make_executable(&target)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let staged = target.with_file_name(format!(".{file_name}.{}.{nanos}.tmp", std::process::id()));
+    let result = (|| {
+        fs::copy(path, &staged)
+            .map_err(|error| format!("Could not install {}: {error}", target.display()))?;
+        make_executable(&staged)?;
+        stage_and_replace(&staged, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result?;
     Ok(target)
+}
+
+fn previous_binary_path(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".previous");
+    target.with_file_name(name)
+}
+
+#[cfg(unix)]
+fn keep_previous_binary(target: &Path) {
+    let previous = previous_binary_path(target);
+    let _ = fs::remove_file(&previous);
+    let _ = fs::hard_link(target, previous);
+}
+
+#[cfg(unix)]
+fn stage_and_replace(staged: &Path, target: &Path) -> Result<(), String> {
+    keep_previous_binary(target);
+    // On Unix, renaming over the running executable is safe: the process keeps
+    // its old inode while every new invocation uses the staged binary.
+    fs::rename(staged, target).map_err(|error| {
+        let _ = fs::remove_file(staged);
+        format!(
+            "Could not replace installed binary {}: {error}",
+            target.display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn stage_and_replace(staged: &Path, target: &Path) -> Result<(), String> {
+    let previous = previous_binary_path(target);
+    let _ = fs::remove_file(&previous);
+    if target.exists() {
+        fs::rename(target, &previous).map_err(|error| {
+            let _ = fs::remove_file(staged);
+            format!("Could not move running binary aside: {error}")
+        })?;
+    }
+    if let Err(error) = fs::rename(staged, target) {
+        let _ = fs::rename(&previous, target);
+        let _ = fs::remove_file(staged);
+        return Err(format!("Could not put new binary in place: {error}"));
+    }
+    Ok(())
 }
 
 fn install_binary(path: &Path, app: &TrackedApp) -> Result<PathBuf, String> {
@@ -1665,6 +2042,36 @@ fn home_dir() -> PathBuf {
 mod tests {
     use super::*;
 
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "obtineo-actions-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    struct HomeGuard(Option<std::ffi::OsString>);
+
+    impl HomeGuard {
+        fn set(path: &Path) -> Self {
+            let previous = std::env::var_os("HOME");
+            std::env::set_var("HOME", path);
+            Self(previous)
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
     #[test]
     fn log_entries_use_local_timestamps() {
         let nanos = SystemTime::now()
@@ -1708,6 +2115,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_homebrew_json_v2_formula_and_cask_versions() {
+        let formula = serde_json::json!({
+            "formulae": [{"versions": {"stable": "0.2.9"}}],
+            "casks": []
+        });
+        let cask = serde_json::json!({
+            "formulae": [],
+            "casks": [{"version": "1.4.2"}]
+        });
+        assert_eq!(homebrew_latest_version(&formula), Some("0.2.9".to_string()));
+        assert_eq!(homebrew_latest_version(&cask), Some("1.4.2".to_string()));
+    }
+
+    #[test]
     fn mise_current_uses_active_version_and_compares_v_prefixes() {
         let output = "lazydocker 0.25.0 (pruned in 24h)\nlazydocker 0.25.2 ~/.config/mise/config.toml 0.25.2";
         assert_eq!(
@@ -1726,6 +2147,7 @@ mod tests {
             None,
         );
         app.installation_method = Some("mise".to_string());
+        app.preferred_installation_method = Some("mise".to_string());
         assert_eq!(package_managers_for_app(&app)[0], PackageManager::Mise);
 
         app.latest_version = Some("v0.25.2".to_string());
@@ -1812,6 +2234,36 @@ mod tests {
             &["upgrade", "fish", "-y"],
             false,
         );
+    }
+
+    #[test]
+    fn missing_homebrew_package_uses_install_instead_of_upgrade() {
+        let installation = PackageInstallation {
+            manager: PackageManager::Homebrew,
+            name: "obscura".to_string(),
+            version: None,
+            latest_version: None,
+            install: true,
+        };
+        let (program, args, privileged) = package_operation_command(&installation);
+        assert_eq!(program, "brew");
+        assert_eq!(args, vec!["install".to_string(), "obscura".to_string()]);
+        assert!(!privileged);
+
+        let update = PackageInstallation {
+            install: false,
+            ..installation
+        };
+        let (_, args, _) = package_operation_command(&update);
+        assert_eq!(args, vec!["upgrade".to_string(), "obscura".to_string()]);
+    }
+
+    #[test]
+    fn fresh_mise_install_uses_latest_and_activates_the_tool() {
+        let (program, args, privileged) = package_install_command(PackageManager::Mise, "fish");
+        assert_eq!(program, "mise");
+        assert_eq!(args, vec!["use".to_string(), "fish@latest".to_string()]);
+        assert!(!privileged);
     }
 
     #[test]
@@ -1942,6 +2394,63 @@ mod tests {
     }
 
     #[test]
+    fn installation_method_normalization_and_package_override_are_scoped() {
+        assert_eq!(normalize_installation_method(" auto ").unwrap(), None);
+        assert_eq!(
+            normalize_installation_method("github").unwrap(),
+            Some("GitHub release asset".to_string())
+        );
+        assert_eq!(
+            normalize_installation_method("homebrew").unwrap(),
+            Some("Homebrew".to_string())
+        );
+        assert!(normalize_installation_method("not-a-manager").is_err());
+
+        let mut app = TrackedApp::new(
+            "fish-shell".to_string(),
+            "https://github.com/fish-shell/fish-shell".to_string(),
+            None,
+        );
+        app.executable = Some("fish-shell".to_string());
+        app.preferred_installation_method = Some("Homebrew".to_string());
+        app.package_name = Some("fish".to_string());
+        assert_eq!(
+            package_names_for_manager(&app, PackageManager::Homebrew),
+            vec!["fish".to_string()]
+        );
+        assert!(package_names_for_manager(&app, PackageManager::Mise)
+            .contains(&"fish-shell".to_string()));
+        assert_eq!(
+            package_managers_for_app(&app),
+            vec![PackageManager::Homebrew]
+        );
+
+        app.preferred_installation_method = Some("GitHub release asset".to_string());
+        assert!(package_managers_for_app(&app).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_detection_skips_missing_and_non_executable_managers() {
+        let directory = scratch_dir("package-path");
+        fs::create_dir_all(&directory).unwrap();
+        let paths = directory.as_os_str();
+        assert!(available_package_managers_from(paths).is_empty());
+
+        let brew = directory.join("brew");
+        fs::write(&brew, "#!/bin/sh\nprintf 'fish 4.9.0\\n'\n").unwrap();
+        assert!(!executable_in_path_from("brew", paths));
+        assert!(available_package_managers_from(paths).is_empty());
+        make_executable(&brew).unwrap();
+        assert_eq!(
+            available_package_managers_from(paths),
+            vec![PackageManager::Homebrew]
+        );
+        assert!(!executable_in_path_from("mise", paths));
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
     fn root_requirement_uses_detected_package_manager() {
         let mut app = TrackedApp::new(
             "repo".to_string(),
@@ -1967,12 +2476,80 @@ mod tests {
     }
 
     #[test]
+    fn staged_replace_keeps_the_previous_binary() {
+        let directory = scratch_dir("staged-replace");
+        fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("obtineo");
+        let staged = directory.join(".obtineo.tmp");
+        let previous = previous_binary_path(&target);
+        fs::write(&target, "old binary").unwrap();
+        fs::write(&staged, "new binary").unwrap();
+
+        stage_and_replace(&staged, &target).unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new binary");
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "old binary");
+        assert!(!staged.exists());
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_binary_as_replaces_a_running_target() {
+        let _env_guard = crate::catalog::STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory = scratch_dir("running-target");
+        let home = directory.join("home");
+        let bin = home.join(".local").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let _home = HomeGuard::set(&home);
+        let target = bin.join("obtineo");
+        let old_script = "#!/bin/sh\nwhile :; do sleep 1; done\n";
+        fs::write(&target, old_script).unwrap();
+        make_executable(&target).unwrap();
+        let mut child = Command::new(&target).spawn().unwrap();
+        thread::sleep(Duration::from_millis(100));
+
+        let source = directory.join("updated-obtineo");
+        let new_script = "#!/bin/sh\necho updated\n";
+        fs::write(&source, new_script).unwrap();
+        let result = install_binary_as(&source, "obtineo");
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            result.is_ok(),
+            "running target replacement failed: {result:?}"
+        );
+        assert_eq!(result.unwrap(), target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), new_script);
+        assert_eq!(
+            fs::read_to_string(previous_binary_path(&target)).unwrap(),
+            old_script
+        );
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
     fn cancelled_download_returns_an_error() {
         let cancel = Arc::new(AtomicBool::new(true));
         set_active_cancel(cancel);
         let result = download_with_progress("https://example.com/app.zip", "app.zip", |_, _| {});
         clear_active_cancel();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn invalid_cached_gzip_archive_is_not_reused() {
+        let directory = scratch_dir("invalid-gzip-cache");
+        fs::create_dir_all(&directory).unwrap();
+        let archive = directory.join("obscura-aarch64-macos.tar.gz");
+        fs::write(&archive, b"\x1f\x8b\x08truncated").unwrap();
+
+        assert!(!cached_download_is_valid(&archive));
+
+        fs::remove_dir_all(directory).ok();
     }
 
     #[cfg(target_os = "macos")]

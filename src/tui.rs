@@ -1,7 +1,9 @@
 use crate::actions;
 use crate::catalog;
 use crate::checker;
-use crate::model::{is_newer, parse_add_input, Catalog, TrackedApp, ADD_USAGE};
+use crate::model::{
+    is_newer, parse_add_input, Catalog, PackageManagerVersion, TrackedApp, ADD_USAGE,
+};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, MouseButton,
     MouseEvent, MouseEventKind,
@@ -93,6 +95,8 @@ enum Mode {
     Add,
     Settings,
     EditApp(usize),
+    EditInstallationMethod(usize, String),
+    SelectInstallationMethod(usize),
     ConfirmUpdate(usize),
     ConfirmUninstall(usize),
     ConfirmDelete(usize),
@@ -120,6 +124,7 @@ enum CheckMessage {
         detected: Option<String>,
         package_latest_version: Option<String>,
         installation_method: Option<String>,
+        package_manager_versions: Vec<PackageManagerVersion>,
         result: Result<checker::CheckResult, String>,
     },
 }
@@ -130,6 +135,8 @@ enum EditField {
     Executable,
     VersionFlag,
     Override,
+    InstallationMethod,
+    PackageName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +154,8 @@ struct TuiApp {
     override_input: String,
     edit_executable_input: String,
     edit_version_flag_input: String,
+    edit_installation_method_input: String,
+    edit_package_name_input: String,
     edit_field: EditField,
     detail_scroll: u16,
     details_tab: DetailsTab,
@@ -170,6 +179,8 @@ impl TuiApp {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
@@ -199,6 +210,10 @@ impl TuiApp {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Add | Mode::EditApp(_) => self.handle_input_key(key),
             Mode::Settings => self.handle_settings_key(key),
+            Mode::EditInstallationMethod(index, selection) => {
+                self.handle_edit_installation_method_key(key, index, selection)
+            }
+            Mode::SelectInstallationMethod(index) => self.handle_install_method_key(key, index),
             Mode::ConfirmUpdate(index) => self.handle_update_confirmation_key(key, index),
             Mode::ConfirmUninstall(index) => self.handle_uninstall_confirmation_key(key, index),
             Mode::ConfirmDelete(index) => self.handle_delete_confirmation_key(key, index),
@@ -254,6 +269,8 @@ impl TuiApp {
                             1 => EditField::Executable,
                             2 => EditField::VersionFlag,
                             3 => EditField::Override,
+                            4 => EditField::InstallationMethod,
+                            5 => EditField::PackageName,
                             _ => continue,
                         };
                         break;
@@ -317,6 +334,8 @@ impl TuiApp {
                 self.override_input.clear();
                 self.edit_executable_input.clear();
                 self.edit_version_flag_input.clear();
+                self.edit_installation_method_input.clear();
+                self.edit_package_name_input.clear();
                 self.edit_field = EditField::Url;
                 self.status = None;
             }
@@ -333,6 +352,11 @@ impl TuiApp {
                         app.executable.clone().unwrap_or_else(|| app.name.clone());
                     self.edit_version_flag_input = app.version_flag.clone();
                     self.override_input = app.installed_version.clone().unwrap_or_default();
+                    self.edit_installation_method_input = app
+                        .preferred_installation_method
+                        .clone()
+                        .unwrap_or_else(|| "auto".to_string());
+                    self.edit_package_name_input = app.package_name.clone().unwrap_or_default();
                     self.edit_field = EditField::Url;
                     self.mode = Mode::EditApp(index);
                 }
@@ -409,6 +433,8 @@ impl TuiApp {
                 self.override_input.clear();
                 self.edit_executable_input.clear();
                 self.edit_version_flag_input.clear();
+                self.edit_installation_method_input.clear();
+                self.edit_package_name_input.clear();
                 self.edit_field = EditField::Url;
                 self.status = None;
             }
@@ -416,6 +442,14 @@ impl TuiApp {
                 let mode = self.mode.clone();
                 match mode {
                     Mode::Add => self.finish_add(),
+                    Mode::EditApp(index) if self.edit_field == EditField::InstallationMethod => {
+                        let selection = if self.edit_installation_method_input.trim().is_empty() {
+                            "auto".to_string()
+                        } else {
+                            self.edit_installation_method_input.clone()
+                        };
+                        self.mode = Mode::EditInstallationMethod(index, selection);
+                    }
                     Mode::EditApp(index) => self.finish_edit_app(index),
                     _ => self.mode = Mode::Normal,
                 }
@@ -426,7 +460,9 @@ impl TuiApp {
                         EditField::Url => EditField::Executable,
                         EditField::Executable => EditField::VersionFlag,
                         EditField::VersionFlag => EditField::Override,
-                        EditField::Override => EditField::Url,
+                        EditField::Override => EditField::InstallationMethod,
+                        EditField::InstallationMethod => EditField::PackageName,
+                        EditField::PackageName => EditField::Url,
                     };
                 }
             }
@@ -436,6 +472,49 @@ impl TuiApp {
             KeyCode::Char(character) => self.active_input_mut().push(character),
             _ => {}
         }
+    }
+
+    fn handle_edit_installation_method_key(
+        &mut self,
+        key: KeyEvent,
+        index: usize,
+        selection: String,
+    ) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::EditApp(index);
+            }
+            KeyCode::Enter => {
+                if actions::normalize_installation_method(&selection).is_ok() {
+                    self.edit_installation_method_input = selection;
+                    self.mode = Mode::EditApp(index);
+                }
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                self.cycle_edit_installation_method(index, selection, false)
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                self.cycle_edit_installation_method(index, selection, true)
+            }
+            _ => {}
+        }
+    }
+
+    fn cycle_edit_installation_method(&mut self, index: usize, current: String, forward: bool) {
+        let choices = actions::installation_method_choices();
+        if choices.is_empty() {
+            return;
+        }
+        let current = choices
+            .iter()
+            .position(|choice| choice.eq_ignore_ascii_case(current.trim()))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % choices.len()
+        } else {
+            (current + choices.len() - 1) % choices.len()
+        };
+        self.mode = Mode::EditInstallationMethod(index, choices[next].clone());
     }
 
     fn handle_log_key(&mut self, key: KeyEvent) {
@@ -491,35 +570,43 @@ impl TuiApp {
         match key.code {
             KeyCode::Char('y') => {
                 let name = self.app_name(index);
-                if let Some(app) = self.catalog.apps.get(index).cloned() {
-                    if app.disabled {
-                        self.mode = Mode::Normal;
-                        self.start_update(index);
-                        return;
+                let Some(mut app) = self.catalog.apps.get(index).cloned() else {
+                    self.mode = Mode::Normal;
+                    return;
+                };
+                if app.disabled {
+                    self.mode = Mode::Normal;
+                    self.start_update(index);
+                    return;
+                }
+                if let Err(message) = update_readiness(&app) {
+                    self.mode = Mode::Normal;
+                    self.status = Some(message);
+                    return;
+                }
+
+                let automatic = app
+                    .preferred_installation_method
+                    .as_deref()
+                    .is_none_or(|method| method.eq_ignore_ascii_case("auto"));
+                if automatic && app.effective_installed_version().is_none() {
+                    if package_manager_install_choices(&app).is_empty() {
+                        app.package_manager_versions = actions::package_manager_versions(&app);
+                        if let Some(target) = self.catalog.apps.get_mut(index) {
+                            target.package_manager_versions = app.package_manager_versions.clone();
+                        }
                     }
-                    if let Err(message) = update_readiness(&app) {
-                        self.mode = Mode::Normal;
-                        self.status = Some(message);
+                    if should_prompt_for_install_method(&app) {
+                        self.input = package_manager_install_choices(&app)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_default();
+                        self.mode = Mode::SelectInstallationMethod(index);
+                        self.status = Some(format!("Choose how to install {name}."));
                         return;
                     }
                 }
-                let requires_root = self
-                    .catalog
-                    .apps
-                    .get(index)
-                    .is_some_and(actions::update_requires_root);
-                self.input.clear();
-                self.operation_progress = Some(actions::Progress::Downloading {
-                    downloaded: 0,
-                    total: None,
-                });
-                self.status = Some(format!("Update confirmed for {name}. Preparing..."));
-                actions::log_top_level(&format!("Install confirmed for {name}."));
-                self.mode = if requires_root {
-                    Mode::RootPassword(index, PendingOperation::Update)
-                } else {
-                    Mode::Working(index, PendingOperation::Update)
-                };
+                self.begin_confirmed_update(index);
             }
             KeyCode::Char('n') | KeyCode::Esc => {
                 self.mode = Mode::Normal;
@@ -527,6 +614,96 @@ impl TuiApp {
             }
             _ => {}
         }
+    }
+
+    fn handle_install_method_key(&mut self, key: KeyEvent, index: usize) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.input.clear();
+                self.status = Some("Update cancelled.".to_string());
+            }
+            KeyCode::Enter => self.finish_install_method_selection(index),
+            KeyCode::Tab | KeyCode::Down => self.cycle_install_method(index, true),
+            KeyCode::BackTab | KeyCode::Up => self.cycle_install_method(index, false),
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(character) => self.input.push(character),
+            _ => {}
+        }
+    }
+
+    fn cycle_install_method(&mut self, index: usize, forward: bool) {
+        let Some(app) = self.catalog.apps.get(index) else {
+            return;
+        };
+        let choices = install_method_choices(app);
+        if choices.is_empty() {
+            return;
+        }
+        let current = choices
+            .iter()
+            .position(|choice| choice.eq_ignore_ascii_case(self.input.trim()))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % choices.len()
+        } else {
+            (current + choices.len() - 1) % choices.len()
+        };
+        self.input = choices[next].clone();
+    }
+
+    fn finish_install_method_selection(&mut self, index: usize) {
+        let method = match actions::normalize_installation_method(&self.input) {
+            Ok(method) => method,
+            Err(error) => {
+                self.status = Some(error);
+                return;
+            }
+        };
+        if method.is_none() {
+            self.status = Some("Choose GitHub release asset or a package manager.".to_string());
+            return;
+        }
+        let Some(mut app) = self.catalog.apps.get(index).cloned() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        app.preferred_installation_method = method.clone();
+        app.installation_method = method;
+        self.catalog.apps[index] = app;
+        if let Err(error) = self.save_catalog() {
+            self.mode = Mode::Normal;
+            self.status = Some(format!("Could not save installation method: {error}"));
+            return;
+        }
+        self.begin_confirmed_update(index);
+    }
+
+    fn begin_confirmed_update(&mut self, index: usize) {
+        if self.catalog.apps.get(index).is_none() {
+            self.mode = Mode::Normal;
+            return;
+        }
+        let name = self.app_name(index);
+        let requires_root = self
+            .catalog
+            .apps
+            .get(index)
+            .is_some_and(actions::update_requires_root);
+        self.input.clear();
+        self.operation_progress = Some(actions::Progress::Downloading {
+            downloaded: 0,
+            total: None,
+        });
+        self.status = Some(format!("Update confirmed for {name}. Preparing..."));
+        actions::log_top_level(&format!("Install confirmed for {name}."));
+        self.mode = if requires_root {
+            Mode::RootPassword(index, PendingOperation::Update)
+        } else {
+            Mode::Working(index, PendingOperation::Update)
+        };
     }
 
     fn handle_uninstall_confirmation_key(&mut self, key: KeyEvent, index: usize) {
@@ -613,6 +790,16 @@ impl TuiApp {
         };
         match parse_add_input(self.input.trim()) {
             Ok(mut replacement) => {
+                let preferred_installation_method = match actions::normalize_installation_method(
+                    &self.edit_installation_method_input,
+                ) {
+                    Ok(method) => method,
+                    Err(error) => {
+                        self.status = Some(error);
+                        return;
+                    }
+                };
+                let package_name = self.edit_package_name_input.trim().to_string();
                 let executable = self.edit_executable_input.trim().to_string();
                 replacement.executable = (!executable.is_empty()).then_some(executable);
                 let version_flag = self.edit_version_flag_input.trim().to_string();
@@ -636,6 +823,9 @@ impl TuiApp {
                 updated.project_description = None;
                 updated.package_latest_version = None;
                 updated.installation_method = None;
+                updated.preferred_installation_method = preferred_installation_method;
+                updated.package_name = (!package_name.is_empty()).then_some(package_name);
+                updated.package_manager_versions.clear();
                 updated.asset_url = None;
                 updated.asset_name = None;
                 updated.last_error = None;
@@ -647,6 +837,8 @@ impl TuiApp {
                 self.override_input.clear();
                 self.edit_executable_input.clear();
                 self.edit_version_flag_input.clear();
+                self.edit_installation_method_input.clear();
+                self.edit_package_name_input.clear();
                 self.start_check(vec![index]);
                 let save_result = self.save_catalog();
                 self.status = Some(match save_result {
@@ -660,6 +852,8 @@ impl TuiApp {
                 self.override_input.clear();
                 self.edit_executable_input.clear();
                 self.edit_version_flag_input.clear();
+                self.edit_installation_method_input.clear();
+                self.edit_package_name_input.clear();
                 self.status = Some(error);
             }
         }
@@ -735,6 +929,7 @@ impl TuiApp {
                             detected,
                             package_latest_version: app.package_latest_version.clone(),
                             installation_method: app.installation_method.clone(),
+                            package_manager_versions: app.package_manager_versions.clone(),
                             result,
                         })
                         .is_err()
@@ -766,6 +961,7 @@ impl TuiApp {
                     detected,
                     package_latest_version,
                     installation_method,
+                    package_manager_versions,
                     result,
                 }) => {
                     received = true;
@@ -773,6 +969,7 @@ impl TuiApp {
                         app.detected_version = detected;
                         app.package_latest_version = package_latest_version;
                         app.installation_method = installation_method;
+                        app.package_manager_versions = package_manager_versions;
                         match result {
                             Ok(check) => {
                                 app.latest_version = Some(check.latest_version);
@@ -963,6 +1160,8 @@ impl TuiApp {
                                 target.detected_version = version;
                                 target.package_latest_version = app.package_latest_version.clone();
                                 target.installation_method = app.installation_method.clone();
+                                target.package_manager_versions =
+                                    app.package_manager_versions.clone();
                             }
                         }
                     }
@@ -977,6 +1176,7 @@ impl TuiApp {
                         target.detected_version = None;
                         target.package_latest_version = None;
                         target.installation_method = None;
+                        target.package_manager_versions.clear();
                     }
                     let save_result = self.save_catalog();
                     self.start_check(vec![index]);
@@ -1009,6 +1209,8 @@ impl TuiApp {
             EditField::Executable => &mut self.edit_executable_input,
             EditField::VersionFlag => &mut self.edit_version_flag_input,
             EditField::Override => &mut self.override_input,
+            EditField::InstallationMethod => &mut self.edit_installation_method_input,
+            EditField::PackageName => &mut self.edit_package_name_input,
         }
     }
 
@@ -1195,6 +1397,7 @@ impl TuiApp {
             }
             (Some(app), DetailsTab::Logs) => {
                 let path = catalog::log_path_for_app(&app.name);
+                catalog::migrate_log(&path);
                 let content = std::fs::read_to_string(&path).unwrap_or_else(|_| {
                     "No installation or uninstall logs for this application yet.".to_string()
                 });
@@ -1262,6 +1465,48 @@ impl TuiApp {
                 None,
                 "Esc / ? / q close".to_string(),
             ),
+            Mode::SelectInstallationMethod(index) => {
+                let choices = self
+                    .catalog
+                    .apps
+                    .get(index)
+                    .map(install_method_choices)
+                    .unwrap_or_else(|| vec!["GitHub release asset".to_string()]);
+                (
+                    "Install application".to_string(),
+                    format!(
+                        "Choose how to install {}.\nMethods: {}",
+                        self.app_name(index),
+                        choices.join(", ")
+                    ),
+                    Some(self.input.clone()),
+                    "Tab choose  Enter install  Esc cancel".to_string(),
+                )
+            }
+            Mode::EditInstallationMethod(index, selection) => {
+                let choices = actions::installation_method_choices();
+                let choices = choices
+                    .iter()
+                    .map(|choice| {
+                        let marker = if choice.eq_ignore_ascii_case(selection.trim()) {
+                            "›"
+                        } else {
+                            " "
+                        };
+                        format!("{marker} {choice}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (
+                    "Installation method".to_string(),
+                    format!(
+                        "Choose the preferred method for {}:\n{choices}",
+                        self.app_name(index)
+                    ),
+                    None,
+                    "↑/↓ move  Enter select  Esc back".to_string(),
+                )
+            }
             Mode::ConfirmUpdate(index) => (
                 "Confirm update".to_string(),
                 format!("Update {}?", self.app_name(index)),
@@ -1432,6 +1677,7 @@ impl TuiApp {
 
     fn draw_log_dialog(&mut self, frame: &mut Frame) {
         let path = catalog::log_path();
+        catalog::migrate_log(&path);
         let content = std::fs::read_to_string(&path)
             .unwrap_or_else(|_| "No activity log entries yet.".to_string());
         let text = format!("{}\n\n{content}", path.display());
@@ -1461,7 +1707,9 @@ impl TuiApp {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(1),
+                Constraint::Length(2),
+                Constraint::Length(3),
+                Constraint::Length(3),
                 Constraint::Length(3),
                 Constraint::Length(3),
                 Constraint::Length(3),
@@ -1471,7 +1719,11 @@ impl TuiApp {
             .split(inner);
         let field_rects = self.edit_dialog_field_rects(frame.area(), index);
         let name = self.app_name(index);
-        frame.render_widget(Paragraph::new(name), chunks[0]);
+        let methods = actions::installation_method_choices().join(", ");
+        frame.render_widget(
+            Paragraph::new(format!("{name}\nMethods: {methods}")),
+            chunks[0],
+        );
         frame.render_widget(
             edit_field_widget(
                 "Repository URL",
@@ -1505,8 +1757,28 @@ impl TuiApp {
             field_rects[3],
         );
         frame.render_widget(
-            Paragraph::new("Tab/click  Enter save  Esc cancel"),
-            chunks[5],
+            edit_field_widget(
+                "Installation method ▾",
+                &self.edit_installation_method_input,
+                self.edit_field == EditField::InstallationMethod,
+            ),
+            field_rects[4],
+        );
+        frame.render_widget(
+            edit_field_widget(
+                "Package name override",
+                &self.edit_package_name_input,
+                self.edit_field == EditField::PackageName,
+            ),
+            field_rects[5],
+        );
+        frame.render_widget(
+            Paragraph::new(if self.edit_field == EditField::InstallationMethod {
+                "Tab/click move  Enter open choices  Esc cancel"
+            } else {
+                "Tab/click move  Enter save  Esc cancel"
+            }),
+            chunks[7],
         );
     }
 
@@ -1519,10 +1791,14 @@ impl TuiApp {
             text_width(&self.edit_executable_input),
             text_width(&self.edit_version_flag_input),
             text_width(&self.override_input),
+            text_width(&self.edit_installation_method_input),
+            text_width(&self.edit_package_name_input),
             text_width("Repository URL") + 6,
             text_width("Executable") + 6,
             text_width("Version flag") + 6,
             text_width("Installed-version override") + 6,
+            text_width("Installation method") + 6,
+            text_width("Package name override") + 6,
             text_width("Edit application") + 4,
         ]
         .into_iter()
@@ -1532,17 +1808,19 @@ impl TuiApp {
             .max(36)
             .min(terminal_area.width as usize)) as u16)
             .max(1);
-        let height = 16.min(terminal_area.height).max(1);
+        let height = 23.min(terminal_area.height).max(1);
         centered_size(terminal_area, width, height)
     }
 
-    fn edit_dialog_field_rects(&self, terminal_area: Rect, index: usize) -> [Rect; 4] {
+    fn edit_dialog_field_rects(&self, terminal_area: Rect, index: usize) -> [Rect; 6] {
         let area = self.edit_dialog_area(terminal_area, index);
         let inner = Block::default().borders(Borders::ALL).inner(area);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(1),
+                Constraint::Length(2),
+                Constraint::Length(3),
+                Constraint::Length(3),
                 Constraint::Length(3),
                 Constraint::Length(3),
                 Constraint::Length(3),
@@ -1550,7 +1828,9 @@ impl TuiApp {
                 Constraint::Length(1),
             ])
             .split(inner);
-        [chunks[1], chunks[2], chunks[3], chunks[4]]
+        [
+            chunks[1], chunks[2], chunks[3], chunks[4], chunks[5], chunks[6],
+        ]
     }
 
     fn app_name(&self, index: usize) -> String {
@@ -1891,13 +2171,40 @@ fn versions_match(installed: &str, latest: &str) -> bool {
     !is_newer(installed, latest) && !is_newer(latest, installed)
 }
 
+fn package_manager_install_choices(app: &TrackedApp) -> Vec<String> {
+    app.package_manager_versions
+        .iter()
+        .filter(|entry| entry.version.is_some())
+        .map(|entry| entry.manager.clone())
+        .collect()
+}
+
+fn should_prompt_for_install_method(app: &TrackedApp) -> bool {
+    let automatic = app
+        .preferred_installation_method
+        .as_deref()
+        .is_none_or(|method| method.eq_ignore_ascii_case("auto"));
+    automatic
+        && app.effective_installed_version().is_none()
+        && !package_manager_install_choices(app).is_empty()
+}
+
+fn install_method_choices(app: &TrackedApp) -> Vec<String> {
+    let mut choices = vec!["GitHub release asset".to_string()];
+    choices.extend(package_manager_install_choices(app));
+    choices
+}
+
 fn update_readiness(app: &TrackedApp) -> Result<(), String> {
     let Some(latest) = app.latest_version.as_deref() else {
         return Ok(());
     };
-    let package_manager = app
-        .installation_method
+    let selected_method = app
+        .preferred_installation_method
         .as_deref()
+        .filter(|method| !method.eq_ignore_ascii_case("auto"))
+        .or(app.installation_method.as_deref());
+    let package_manager = selected_method
         .is_some_and(|method| method != "GitHub release asset" && method != "unknown");
     let installed = if package_manager {
         app.detected_version
@@ -1943,16 +2250,23 @@ fn update_readiness(app: &TrackedApp) -> Result<(), String> {
         ));
     }
     if package_manager {
-        if let Some(package_latest) = app.package_latest_version.as_deref() {
+        let package_latest = app
+            .package_manager_versions
+            .iter()
+            .find(|entry| {
+                selected_method
+                    .is_some_and(|method| entry.manager.eq_ignore_ascii_case(method.trim()))
+            })
+            .and_then(|entry| entry.version.as_deref())
+            .or(app.package_latest_version.as_deref());
+        if let Some(package_latest) = package_latest {
             if versions_match(package_latest, latest) {
                 return Ok(());
             }
             if is_newer(latest, package_latest) {
                 return Err(format!(
                     "{} has {}, but GitHub latest is {}. The package manager may not have caught up yet.",
-                    app.installation_method
-                        .as_deref()
-                        .unwrap_or("package manager"),
+                    selected_method.unwrap_or("package manager"),
                     package_latest,
                     latest
                 ));
@@ -2006,20 +2320,42 @@ fn overview_text(app: &TrackedApp) -> String {
     } else {
         ""
     };
-    format!(
-        "{name}\n{underline}\n\n{description}\n\nurl: {}\nstatus: {status}\ninstallation: {}\ncli: {}\ninstalled: {installed}{override_note}\nlatest: {}\nlatest release date: {}\n\nerror: {}",
+    let selected_method = app
+        .preferred_installation_method
+        .as_deref()
+        .filter(|method| !method.eq_ignore_ascii_case("auto"))
+        .or(app.installation_method.as_deref())
+        .unwrap_or("unknown");
+    let mut text = format!(
+        "{name}\n{underline}\n\n{description}\n\nurl: {}\nstatus: {status}\ninstallation: {selected_method}\ncli: {}\ninstalled: {installed}{override_note}\nlatest: {}\nlatest release date: {}",
         app.url,
-        app.installation_method.as_deref().unwrap_or("unknown"),
         app.executable
             .as_deref()
             .map(|executable| format!("{executable} {}", app.version_flag))
             .unwrap_or_else(|| "not set".to_string()),
         app.latest_version.as_deref().unwrap_or("not checked"),
         release_date_label(app.latest_release_date.as_deref()),
-        app.last_error
-            .clone()
-            .unwrap_or_else(|| "none".to_string())
-    )
+    );
+    if let Some(package_name) = app.package_name.as_deref().filter(|name| !name.is_empty()) {
+        text.push_str(&format!("\npackage name: {package_name}"));
+    }
+    text.push_str("\n\npackage manager latest:\n");
+    if app.package_manager_versions.is_empty() {
+        text.push_str("  not checked\n");
+    } else {
+        for entry in &app.package_manager_versions {
+            text.push_str(&format!(
+                "  {}: {}\n",
+                entry.manager,
+                entry.version.as_deref().unwrap_or("not found")
+            ));
+        }
+    }
+    text.push_str(&format!(
+        "\nerror: {}",
+        app.last_error.clone().unwrap_or_else(|| "none".to_string())
+    ));
+    text
 }
 
 fn release_date_label(value: Option<&str>) -> String {
@@ -2186,6 +2522,8 @@ mod tests {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
@@ -2235,6 +2573,8 @@ mod tests {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
@@ -2313,6 +2653,8 @@ mod tests {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
@@ -2330,6 +2672,8 @@ mod tests {
         assert_eq!(app.input, "https://github.com/fish-shell/fish-shell");
         assert_eq!(app.edit_executable_input, "fish");
         assert_eq!(app.edit_version_flag_input, "--version");
+        assert_eq!(app.edit_installation_method_input, "auto");
+        assert!(app.edit_package_name_input.is_empty());
 
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert!(matches!(app.edit_field, EditField::Executable));
@@ -2338,11 +2682,38 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert!(matches!(app.edit_field, EditField::Override));
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(app.edit_field, EditField::InstallationMethod));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::EditInstallationMethod(0, _)));
+        let mut picker_terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        picker_terminal.draw(|frame| app.draw(frame)).unwrap();
+        let picker_content = picker_terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(picker_content.contains("Installation method"));
+        assert!(picker_content.contains("› auto"));
+        assert!(picker_content.contains("GitHub release asset"));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(
+            app.mode,
+            Mode::EditInstallationMethod(0, ref selection)
+                if selection == "GitHub release asset"
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::EditApp(0)));
+        assert_eq!(app.edit_installation_method_input, "GitHub release asset");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(app.edit_field, EditField::PackageName));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert!(matches!(app.edit_field, EditField::Url));
 
         let terminal_area = Rect::new(0, 0, 120, 40);
         let modal_area = app.edit_dialog_area(terminal_area, 0);
-        assert!(modal_area.height <= 16);
+        assert!(modal_area.height <= 23);
         assert!(modal_area.width < terminal_area.width);
         let fields = app.edit_dialog_field_rects(terminal_area, 0);
         for (index, expected) in [
@@ -2350,6 +2721,8 @@ mod tests {
             EditField::Executable,
             EditField::VersionFlag,
             EditField::Override,
+            EditField::InstallationMethod,
+            EditField::PackageName,
         ]
         .into_iter()
         .enumerate()
@@ -2381,11 +2754,16 @@ mod tests {
         assert!(content.contains("Executable"));
         assert!(content.contains("Version flag"));
         assert!(content.contains("Installed-version override"));
+        assert!(content.contains("Installation method"));
+        assert!(content.contains("Package name override"));
+        assert!(content.contains("GitHub release asset"));
         assert!(!content.contains("github https://github.com/fish-shell/fish-shell"));
 
         app.edit_executable_input = "fish-custom".to_string();
         app.edit_version_flag_input = "-V".to_string();
         app.override_input = "4.8.0".to_string();
+        app.edit_installation_method_input = "Homebrew".to_string();
+        app.edit_package_name_input = "fish".to_string();
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let loaded = catalog::load_from(&directory.join("config.toml")).unwrap();
         assert_eq!(
@@ -2395,6 +2773,11 @@ mod tests {
         assert_eq!(loaded.apps[0].executable.as_deref(), Some("fish-custom"));
         assert_eq!(loaded.apps[0].version_flag, "-V");
         assert_eq!(loaded.apps[0].installed_version.as_deref(), Some("4.8.0"));
+        assert_eq!(
+            loaded.apps[0].preferred_installation_method.as_deref(),
+            Some("Homebrew")
+        );
+        assert_eq!(loaded.apps[0].package_name.as_deref(), Some("fish"));
 
         drop(storage);
     }
@@ -2415,6 +2798,8 @@ mod tests {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
@@ -2481,6 +2866,34 @@ mod tests {
         assert!(text.contains("status: 🟢 enabled"));
         app.disabled = true;
         assert!(overview_text(&app).contains("status: 🔴 disabled"));
+    }
+
+    #[test]
+    fn overview_lists_available_manager_versions_and_selected_override() {
+        let mut app = TrackedApp::new(
+            "fish-shell".to_string(),
+            "https://github.com/fish-shell/fish-shell".to_string(),
+            None,
+        );
+        app.preferred_installation_method = Some("Homebrew".to_string());
+        app.package_name = Some("fish".to_string());
+        app.package_manager_versions = vec![
+            PackageManagerVersion {
+                manager: "Homebrew".to_string(),
+                version: Some("4.10.0".to_string()),
+            },
+            PackageManagerVersion {
+                manager: "mise".to_string(),
+                version: None,
+            },
+        ];
+
+        let text = overview_text(&app);
+        assert!(text.contains("installation: Homebrew"));
+        assert!(text.contains("package name: fish"));
+        assert!(text.contains("package manager latest:"));
+        assert!(text.contains("Homebrew: 4.10.0"));
+        assert!(text.contains("mise: not found"));
     }
 
     #[test]
@@ -2580,6 +2993,8 @@ mod tests {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
@@ -2790,6 +3205,7 @@ mod tests {
         catalog
             .apps
             .push(parse_add_input("https://github.com/owner/repo").unwrap());
+        catalog.apps[0].preferred_installation_method = Some("GitHub release asset".to_string());
         let mut app = TuiApp {
             catalog,
             selected: 0,
@@ -2798,6 +3214,8 @@ mod tests {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
@@ -2835,6 +3253,55 @@ mod tests {
     }
 
     #[test]
+    fn uninstalled_obscura_prompts_for_homebrew_install_method() {
+        let _env_guard = catalog::STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let storage = IsolatedStorage::new("obscura-install-method");
+        let directory = storage.directory.clone();
+        let mut catalog = Catalog::default();
+        let mut tracked = parse_add_input("https://github.com/h4ckf0r0day/obscura").unwrap();
+        tracked.installation_method = Some("GitHub release asset".to_string());
+        tracked.package_manager_versions = vec![PackageManagerVersion {
+            manager: "Homebrew".to_string(),
+            version: Some("0.2.9".to_string()),
+        }];
+        catalog.apps.push(tracked);
+        let mut app = test_app(catalog);
+        app.mode = Mode::ConfirmUpdate(0);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+        assert!(matches!(app.mode, Mode::SelectInstallationMethod(0)));
+        assert_eq!(app.input, "Homebrew");
+        let content = rendered_content(&mut app, 120, 40);
+        assert!(content.contains("Install application"));
+        assert!(content.contains("Homebrew"));
+        assert!(content.contains("GitHub release asset"));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input, "GitHub release asset");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input, "Homebrew");
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            app.mode,
+            Mode::Working(0, PendingOperation::Update)
+        ));
+        assert_eq!(
+            app.catalog.apps[0].preferred_installation_method.as_deref(),
+            Some("Homebrew")
+        );
+        let loaded = catalog::load_from(&directory.join("config.toml")).unwrap();
+        assert_eq!(
+            loaded.apps[0].preferred_installation_method.as_deref(),
+            Some("Homebrew")
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        drop(storage);
+    }
+
+    #[test]
     fn log_viewer_scrolls_and_closes() {
         let mut app = TuiApp {
             catalog: Catalog::default(),
@@ -2844,6 +3311,8 @@ mod tests {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
@@ -2878,6 +3347,8 @@ mod tests {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
@@ -2916,6 +3387,8 @@ mod tests {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
@@ -2956,6 +3429,8 @@ mod tests {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
@@ -3050,6 +3525,8 @@ mod tests {
             override_input: String::new(),
             edit_executable_input: String::new(),
             edit_version_flag_input: String::new(),
+            edit_installation_method_input: String::new(),
+            edit_package_name_input: String::new(),
             edit_field: EditField::Url,
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,

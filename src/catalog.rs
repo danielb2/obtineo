@@ -95,6 +95,10 @@ struct AppConfig {
     installed_version: Option<String>,
     #[serde(default)]
     disabled: bool,
+    #[serde(default)]
+    preferred_installation_method: Option<String>,
+    #[serde(default)]
+    package_name: Option<String>,
 }
 
 impl AppConfig {
@@ -107,6 +111,8 @@ impl AppConfig {
             version_flag: app.version_flag.clone(),
             installed_version: app.installed_version.clone(),
             disabled: app.disabled,
+            preferred_installation_method: app.preferred_installation_method.clone(),
+            package_name: app.package_name.clone(),
         }
     }
 
@@ -120,6 +126,8 @@ impl AppConfig {
         app.executable = self.executable.clone();
         app.version_flag = self.version_flag.clone();
         app.disabled = self.disabled;
+        app.preferred_installation_method = self.preferred_installation_method.clone();
+        app.package_name = self.package_name.clone();
         app
     }
 
@@ -131,6 +139,8 @@ impl AppConfig {
         app.version_flag = self.version_flag.clone();
         app.installed_version = self.installed_version.clone();
         app.disabled = self.disabled;
+        app.preferred_installation_method = self.preferred_installation_method.clone();
+        app.package_name = self.package_name.clone();
     }
 }
 
@@ -252,11 +262,80 @@ pub fn log_path_for_app(app_name: &str) -> PathBuf {
     data_dir().join("logs").join(directory).join("install.log")
 }
 
+/// Migrate epoch-prefixed entries written by older obtineo versions.
+pub(crate) fn migrate_log(path: &Path) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let mut migrated = String::with_capacity(text.len());
+    let mut changed = false;
+    for line in text.split_inclusive('\n') {
+        let (content, ending) = line
+            .strip_suffix('\n')
+            .map(|content| (content, "\n"))
+            .unwrap_or((line, ""));
+        let (content, carriage_return) = content
+            .strip_suffix('\r')
+            .map(|content| (content, "\r"))
+            .unwrap_or((content, ""));
+        let original = content;
+        let content = migrate_log_line(content);
+        changed |= content != original;
+        migrated.push_str(&content);
+        migrated.push_str(carriage_return);
+        migrated.push_str(ending);
+    }
+    if changed {
+        let _ = fs::write(path, migrated);
+    }
+}
+
+fn migrate_log_line(line: &str) -> String {
+    let Some(rest) = line.strip_prefix('[') else {
+        return line.to_string();
+    };
+    let Some((timestamp, suffix)) = rest.split_once(']') else {
+        return line.to_string();
+    };
+    if timestamp.is_empty()
+        || !timestamp
+            .chars()
+            .all(|character| character.is_ascii_digit())
+    {
+        return line.to_string();
+    }
+    let Ok(epoch) = timestamp.parse::<i64>() else {
+        return line.to_string();
+    };
+    let Some(datetime) = chrono::DateTime::from_timestamp(epoch, 0) else {
+        return line.to_string();
+    };
+    let timestamp = datetime
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S");
+    format!("[{timestamp}]{suffix}")
+}
+
+fn migrate_log_directory(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            migrate_log_directory(&path);
+        } else if path.extension().and_then(|extension| extension.to_str()) == Some("log") {
+            migrate_log(&path);
+        }
+    }
+}
+
 /// Reads the last `limit` lines of a log file, oldest first.
 pub fn recent_log_lines(path: &Path, limit: usize) -> Vec<String> {
     if limit == 0 {
         return Vec::new();
     }
+    migrate_log(path);
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -303,10 +382,27 @@ fn load_from_paths(
         save_config(settings_path, &config_from_catalog(&legacy))?;
         return Ok(legacy);
     }
-    Ok(Catalog::default())
+
+    // A new installation tracks Obtineo itself so its own updates are visible
+    // alongside every other application. Existing configs and metadata are
+    // deliberately left untouched by this branch.
+    let mut fresh = Catalog::default();
+    let mut obtineo = TrackedApp::new(
+        "obtineo".to_string(),
+        "https://github.com/danielb2/obtineo".to_string(),
+        Some(env!("CARGO_PKG_VERSION").to_string()),
+    );
+    obtineo.executable = Some("obtineo".to_string());
+    obtineo.version_flag = "--version".to_string();
+    obtineo.preferred_installation_method = Some("GitHub release asset".to_string());
+    fresh.apps.push(obtineo);
+    save_app_data(data_path, &app_data_from_catalog(&fresh))?;
+    save_config(settings_path, &config_from_catalog(&fresh))?;
+    Ok(fresh)
 }
 
 pub fn load() -> Result<Catalog, String> {
+    migrate_log_directory(&data_dir().join("logs"));
     load_from_paths(&config_path(), &catalog_path(), &legacy_catalog_path())
 }
 
@@ -422,6 +518,31 @@ mod tests {
     }
 
     #[test]
+    fn fresh_storage_seeds_obtineo_without_duplicates() {
+        let directory = scratch_dir("fresh-self-entry");
+        let config_path = directory.join("config.toml");
+        let metadata_path = directory.join("metadata.toml");
+        let legacy_path = directory.join("catalog.json");
+
+        let first = load_from_paths(&config_path, &metadata_path, &legacy_path).unwrap();
+        assert_eq!(first.apps.len(), 1);
+        assert_eq!(first.apps[0].name, "obtineo");
+        assert_eq!(first.apps[0].url, "https://github.com/danielb2/obtineo");
+        assert_eq!(first.apps[0].executable.as_deref(), Some("obtineo"));
+        assert_eq!(
+            first.apps[0].installed_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert!(config_path.exists());
+        assert!(metadata_path.exists());
+
+        let second = load_from_paths(&config_path, &metadata_path, &legacy_path).unwrap();
+        assert_eq!(second.apps.len(), 1);
+        assert_eq!(second.apps[0].name, "obtineo");
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
     fn json_catalog_round_trips_for_legacy_files() {
         let directory = scratch_dir("json-round-trip");
         let path = directory.join("catalog.json");
@@ -522,6 +643,26 @@ mod tests {
             loaded.apps[0].release_notes.as_deref(),
             Some("Release notes")
         );
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn legacy_epoch_log_timestamps_are_migrated() {
+        let directory = scratch_dir("log-migration");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("obtineo.log");
+        fs::write(&path, "[1700000000] old entry\n[not-an-epoch] keep me\n").unwrap();
+
+        migrate_log(&path);
+
+        let expected = chrono::DateTime::from_timestamp(1_700_000_000, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S");
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains(&format!("[{expected}] old entry")));
+        assert!(content.contains("[not-an-epoch] keep me"));
+        assert!(!content.contains("[1700000000]"));
         fs::remove_dir_all(directory).ok();
     }
 
