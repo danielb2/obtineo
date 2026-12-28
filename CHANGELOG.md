@@ -2,6 +2,17 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.5.0 - 2026-12-28
+
+### Features
+- Added `U` uninstall with confirmation, package-manager or installed-file removal, and root-password support while keeping apps tracked.
+- Added `?` shortcut help, a top-bar help hint, a Dash activity footer, and a per-app `[logs]` details tab.
+- Added local timestamps to log entries and a `⊘` gutter marker for disabled apps.
+
+### Fixes
+- Suppressed debug logging from quiet package-manager probes.
+- Removed the `[disabled]` suffix and distinguished unknown versions with light gray from disabled apps with dark gray.
+
 ## 0.4.0 - 2026-12-27
 
 ### Features
