@@ -583,6 +583,9 @@ impl TuiApp {
                     return;
                 }
                 if let Err(message) = update_readiness(&app) {
+                    if self.prompt_for_update_method(index, &app) {
+                        return;
+                    }
                     self.mode = Mode::Normal;
                     self.status = Some(message);
                     return;
@@ -682,6 +685,19 @@ impl TuiApp {
             return;
         }
         self.begin_confirmed_update(index);
+    }
+
+    fn prompt_for_update_method(&mut self, index: usize, app: &TrackedApp) -> bool {
+        let Some(method) = update_method_choices(app).into_iter().next() else {
+            return false;
+        };
+        self.input = method;
+        self.mode = Mode::SelectInstallationMethod(index);
+        self.status = Some(format!(
+            "The selected package manager is behind. Choose an update method for {}.",
+            app.name
+        ));
+        true
     }
 
     fn begin_confirmed_update(&mut self, index: usize) {
@@ -1044,6 +1060,9 @@ impl TuiApp {
             return;
         }
         if let Err(message) = update_readiness(&app) {
+            if self.prompt_for_update_method(index, &app) {
+                return;
+            }
             self.mode = Mode::Normal;
             self.status = Some(message);
             return;
@@ -2192,6 +2211,30 @@ fn install_method_choices(app: &TrackedApp) -> Vec<String> {
     choices
 }
 
+fn update_method_choices(app: &TrackedApp) -> Vec<String> {
+    let Some(latest) = app.latest_version.as_deref() else {
+        return Vec::new();
+    };
+    let selected_method = app
+        .preferred_installation_method
+        .as_deref()
+        .filter(|method| !method.eq_ignore_ascii_case("auto"))
+        .or(app.installation_method.as_deref());
+    app.package_manager_versions
+        .iter()
+        .filter(|entry| {
+            selected_method.is_none_or(|method| !entry.manager.eq_ignore_ascii_case(method))
+        })
+        .filter(|entry| {
+            entry
+                .version
+                .as_deref()
+                .is_some_and(|version| versions_match(version, latest))
+        })
+        .map(|entry| entry.manager.clone())
+        .collect()
+}
+
 fn update_readiness(app: &TrackedApp) -> Result<(), String> {
     let Some(latest) = app.latest_version.as_deref() else {
         return Ok(());
@@ -3056,6 +3099,41 @@ mod tests {
 
         assert!(error.contains("already up to date"));
         assert!(!error.contains("9380 > 4.10.0"));
+    }
+
+    #[test]
+    fn update_offers_mise_when_selected_apk_package_is_behind() {
+        let mut app = TrackedApp::new(
+            "fish-shell".to_string(),
+            "https://github.com/fish-shell/fish-shell".to_string(),
+            Some("4.9.0".to_string()),
+        );
+        app.latest_version = Some("4.10.0".to_string());
+        app.installation_method = Some("apk".to_string());
+        app.package_manager_versions = vec![
+            PackageManagerVersion {
+                manager: "apk".to_string(),
+                version: Some("4.8.1-r1".to_string()),
+            },
+            PackageManagerVersion {
+                manager: "mise".to_string(),
+                version: Some("4.10.0".to_string()),
+            },
+        ];
+        let mut tui = test_app(Catalog {
+            apps: vec![app],
+            ..Catalog::default()
+        });
+
+        tui.request_update(0);
+
+        assert!(matches!(tui.mode, Mode::SelectInstallationMethod(0)));
+        assert_eq!(tui.input, "mise");
+        assert!(tui
+            .status
+            .as_deref()
+            .unwrap()
+            .contains("selected package manager is behind"));
     }
 
     #[test]

@@ -446,7 +446,6 @@ fn detect_package_installation(app: &TrackedApp) -> Option<PackageInstallation> 
                 {
                     continue;
                 }
-                let stdout = String::from_utf8_lossy(&output.stdout);
                 let version = match manager {
                     PackageManager::Mise => parse_mise_current_version(&stdout),
                     PackageManager::Apk => parse_apk_package_version(&stdout, &name),
