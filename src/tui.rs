@@ -3213,6 +3213,10 @@ mod tests {
 
     #[test]
     fn update_confirmation_enters_progress_mode() {
+        let _env_guard = catalog::STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _storage = IsolatedStorage::new("update-confirmation");
         let mut catalog = Catalog::default();
         catalog
             .apps

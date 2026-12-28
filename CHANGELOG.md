@@ -2,6 +2,19 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.5.1 - 2026-12-28
+
+### Features
+- Added per-app installation-method and package-name choices, with latest versions from available package managers shown in Overview.
+- Prompted for a package manager or GitHub release asset when installing an app that is not currently detected; fresh installs use native package-manager commands.
+- Seeded fresh configurations with Obtineo itself and added a selectable installation-method dropdown in the edit dialog.
+
+### Fixes
+- Honored manual installed-version overrides over detected package-manager versions during update readiness checks.
+- Parsed Homebrew JSON v2 formula and cask metadata so available packages appear as install choices.
+- Discarded cancelled or incomplete downloads and validated cached tar.gz archives before reuse.
+- Preserved the running binary during self-update and migrated legacy epoch log timestamps to local time.
+
 ## 0.5.0 - 2026-12-28
 
 ### Features
