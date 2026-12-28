@@ -1829,7 +1829,9 @@ fn app_row(
     let arrow = ljust("->", 3);
     let latest = ljust(&latest_label(app), latest_width);
     let version_block_width = current_width + 1 + 3 + latest_width;
-    let display_name = if app.update_available() {
+    let display_name = if app.disabled {
+        format!("⊘ {}", app.name)
+    } else if app.update_available() {
         format!("* {}", app.name)
     } else {
         app.name.clone()
@@ -1975,7 +1977,7 @@ fn version_style(app: &TrackedApp) -> Style {
             Style::default().fg(Color::Red)
         }
         (Some(_), Some(_)) => Style::default().fg(Color::Green),
-        _ => Style::default().fg(Color::Gray),
+        _ => Style::default().fg(Color::Indexed(250)),
     }
 }
 
@@ -2675,17 +2677,20 @@ mod tests {
             None,
         );
         app.latest_version = Some("1.0".to_string());
-        assert_eq!(version_style(&app).fg, Some(Color::Gray));
+        assert_eq!(version_style(&app).fg, Some(Color::Indexed(250)));
 
         app.installed_version = Some("1.0".to_string());
         app.latest_version = None;
-        assert_eq!(version_style(&app).fg, Some(Color::Gray));
+        assert_eq!(version_style(&app).fg, Some(Color::Indexed(250)));
         assert_eq!(latest_label(&app), "?");
 
         app.latest_version = Some("1.0".to_string());
         app.disabled = true;
         assert_eq!(version_style(&app).fg, Some(Color::DarkGray));
         assert_eq!(latest_label(&app), "1.0");
+
+        let row = app_row(&app, 60, 5, 12);
+        assert!(row.spans[0].content.starts_with("⊘ "));
     }
 
     #[test]
