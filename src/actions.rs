@@ -1013,6 +1013,27 @@ impl Progress {
     }
 }
 
+#[derive(Debug)]
+pub enum UninstallError {
+    PermissionDenied { path: PathBuf, reason: String },
+    Failed(String),
+}
+
+impl std::fmt::Display for UninstallError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PermissionDenied { path, reason } => {
+                write!(
+                    formatter,
+                    "Permission denied removing {}: {reason}",
+                    path.display()
+                )
+            }
+            Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     if bytes >= 1_000_000 {
         format!("{:.1} MB", bytes as f64 / 1_000_000.0)
@@ -1063,22 +1084,22 @@ pub fn perform_uninstall_cancellable<F>(
     cancel: Arc<AtomicBool>,
     password: Option<String>,
     on_progress: F,
-) -> Result<String, String>
+) -> Result<String, UninstallError>
 where
     F: FnMut(Progress),
 {
     set_active_cancel(cancel);
     set_active_password(password);
-    let result = perform_uninstall_with_progress(app, on_progress);
+    let result = perform_uninstall_with_progress_detailed(app, on_progress);
     clear_active_password();
     clear_active_cancel();
     result
 }
 
-pub fn perform_uninstall_with_progress<F>(
+fn perform_uninstall_with_progress_detailed<F>(
     app: &TrackedApp,
     mut on_progress: F,
-) -> Result<String, String>
+) -> Result<String, UninstallError>
 where
     F: FnMut(Progress),
 {
@@ -1096,17 +1117,21 @@ where
 fn perform_uninstall_inner_with_progress<F>(
     app: &TrackedApp,
     on_progress: &mut F,
-) -> Result<String, String>
+) -> Result<String, UninstallError>
 where
     F: FnMut(Progress),
 {
     if let Some(installation) = detect_package_installation(app) {
-        return uninstall_with_package_manager(&installation, on_progress);
+        return uninstall_with_package_manager(&installation, on_progress)
+            .map_err(UninstallError::Failed);
     }
     uninstall_installed_asset(app, on_progress)
 }
 
-fn uninstall_installed_asset<F>(app: &TrackedApp, on_progress: &mut F) -> Result<String, String>
+fn uninstall_installed_asset<F>(
+    app: &TrackedApp,
+    on_progress: &mut F,
+) -> Result<String, UninstallError>
 where
     F: FnMut(Progress),
 {
@@ -1155,35 +1180,55 @@ where
         }
         log_event(&format!("Removing {}.", path.display()));
         let result = if path.is_dir() {
-            if path.starts_with("/Applications") || path.starts_with("/System/Applications") {
-                let path_string = path.to_string_lossy().to_string();
-                run_privileged("rm", &["-rf", &path_string]).map(|_| ())
-            } else {
-                fs::remove_dir_all(&path).map_err(|error| error.to_string())
-            }
+            remove_installed_directory(&path)
         } else {
-            fs::remove_file(&path).map_err(|error| error.to_string())
+            fs::remove_file(&path).map_err(|error| UninstallError::Failed(error.to_string()))
         };
         match result {
             Ok(()) => removed.push(path.display().to_string()),
-            Err(error) => last_error = Some(error),
+            Err(error @ UninstallError::PermissionDenied { .. }) => return Err(error),
+            Err(UninstallError::Failed(error)) => last_error = Some(error),
         }
     }
     on_progress(Progress::Verifying);
     if removed.is_empty() {
-        return Err(match last_error {
+        return Err(UninstallError::Failed(match last_error {
             Some(error) => format!("Could not remove installed files: {error}"),
             None => format!(
                 "No installed files found for {}. Press x to stop tracking it.",
                 app.name
             ),
-        });
+        }));
     }
     Ok(format!(
         "Removed installed files for {}: {}",
         app.name,
         removed.join(", ")
     ))
+}
+
+fn remove_installed_directory(path: &Path) -> Result<(), UninstallError> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                && (path.starts_with("/Applications")
+                    || path.starts_with("/System/Applications")) =>
+        {
+            if active_password().is_some() {
+                let path_string = path.to_string_lossy().to_string();
+                run_privileged("rm", &["-rf", &path_string])
+                    .map(|_| ())
+                    .map_err(UninstallError::Failed)
+            } else {
+                Err(UninstallError::PermissionDenied {
+                    path: path.to_path_buf(),
+                    reason: error.to_string(),
+                })
+            }
+        }
+        Err(error) => Err(UninstallError::Failed(error.to_string())),
+    }
 }
 
 fn is_safe_component(value: &str) -> bool {
@@ -1213,11 +1258,7 @@ fn operation_requires_root(app: &TrackedApp) -> bool {
     }
     app.asset_name.as_deref().is_some_and(|asset| {
         let asset = asset.to_ascii_lowercase();
-        asset.ends_with(".pkg")
-            || asset.ends_with(".dmg")
-            || asset.ends_with(".deb")
-            || asset.ends_with(".rpm")
-            || asset.ends_with(".app.zip")
+        asset.ends_with(".pkg") || asset.ends_with(".deb") || asset.ends_with(".rpm")
     })
 }
 
@@ -1641,11 +1682,7 @@ fn install_dmg(path: &Path) -> Result<String, String> {
         false,
     )?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mount = stdout
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("/Volumes/"))
-        .map(str::to_string)
+    let mount = parse_dmg_mount_point(&stdout)
         .ok_or_else(|| "Could not determine the DMG mount point.".to_string())?;
     let result = (|| -> Result<String, String> {
         let bundle = find_app_bundle(Path::new(&mount))?;
@@ -1654,6 +1691,14 @@ fn install_dmg(path: &Path) -> Result<String, String> {
     })();
     let _ = run_command("hdiutil", &["detach", &mount, "-quiet"], false);
     result
+}
+
+fn parse_dmg_mount_point(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        let path_start = line.find("/Volumes/")?;
+        let mount = line[path_start..].trim();
+        (!mount.is_empty()).then(|| mount.to_string())
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2180,6 +2225,29 @@ mod tests {
     }
 
     #[test]
+    fn parses_dmg_mount_point_at_end_of_hdiutil_device_line() {
+        let output = "/dev/disk4s1\tApple_HFS\t/Volumes/Fovelle\n";
+        assert_eq!(
+            parse_dmg_mount_point(output).as_deref(),
+            Some("/Volumes/Fovelle")
+        );
+    }
+
+    #[test]
+    fn preserves_spaces_in_dmg_mount_point() {
+        let output = "/dev/disk4s1 Apple_HFS /Volumes/Fovelle Installer\n";
+        assert_eq!(
+            parse_dmg_mount_point(output).as_deref(),
+            Some("/Volumes/Fovelle Installer")
+        );
+    }
+
+    #[test]
+    fn rejects_hdiutil_output_without_a_volume_mount_point() {
+        assert_eq!(parse_dmg_mount_point("/dev/disk4s1 Apple_HFS\n"), None);
+    }
+
+    #[test]
     fn recognizes_updates_to_the_running_executable() {
         let mut app = TrackedApp::new(
             "obtineo".to_string(),
@@ -2418,6 +2486,23 @@ mod tests {
         }
         app.asset_name = Some("repo.pkg".to_string());
         assert!(uninstall_requires_root(&app));
+        app.asset_name = Some("repo.dmg".to_string());
+        assert!(!uninstall_requires_root(&app));
+        assert!(!update_requires_root(&app));
+        app.asset_name = Some("repo.app.zip".to_string());
+        assert!(!uninstall_requires_root(&app));
+        assert!(!update_requires_root(&app));
+    }
+
+    #[test]
+    fn removes_user_owned_app_bundle_without_privilege() {
+        let directory = scratch_dir("user-app-bundle");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("Contents"), "app").unwrap();
+
+        remove_installed_directory(&directory).unwrap();
+
+        assert!(!directory.exists());
     }
 
     #[test]
@@ -2540,8 +2625,14 @@ mod tests {
             );
         }
         app.installation_method = Some("GitHub release asset".to_string());
-        app.asset_name = Some("repo.deb".to_string());
-        assert!(update_requires_root(&app));
+        for asset in ["repo.pkg", "repo.deb", "repo.rpm"] {
+            app.asset_name = Some(asset.to_string());
+            assert!(update_requires_root(&app), "{asset} should require root");
+        }
+        app.asset_name = Some("repo.dmg".to_string());
+        assert!(!update_requires_root(&app));
+        app.asset_name = Some("repo.app.zip".to_string());
+        assert!(!update_requires_root(&app));
         app.asset_name = Some("repo.tar.gz".to_string());
         assert!(!update_requires_root(&app));
     }

@@ -146,6 +146,7 @@ enum PendingOperation {
 enum OperationMessage {
     Progress(actions::Progress),
     Finished(Result<String, String>),
+    NeedsPrivilege { path: String, reason: String },
 }
 
 enum CheckMessage {
@@ -1133,12 +1134,24 @@ impl TuiApp {
                 PendingOperation::Update => {
                     actions::perform_update_cancellable(&app, worker_cancel, password, on_progress)
                 }
-                PendingOperation::Uninstall => actions::perform_uninstall_cancellable(
-                    &app,
-                    worker_cancel,
-                    password,
-                    on_progress,
-                ),
+                PendingOperation::Uninstall => {
+                    match actions::perform_uninstall_cancellable(
+                        &app,
+                        worker_cancel,
+                        password,
+                        on_progress,
+                    ) {
+                        Ok(message) => Ok(message),
+                        Err(actions::UninstallError::PermissionDenied { path, reason }) => {
+                            let _ = sender.send(OperationMessage::NeedsPrivilege {
+                                path: path.display().to_string(),
+                                reason,
+                            });
+                            return;
+                        }
+                        Err(actions::UninstallError::Failed(error)) => Err(error),
+                    }
+                }
             };
             let _ = sender.send(OperationMessage::Finished(result));
         });
@@ -1161,6 +1174,14 @@ impl TuiApp {
             match receiver.try_recv() {
                 Ok(OperationMessage::Progress(progress)) => {
                     self.operation_progress = Some(progress);
+                }
+                Ok(OperationMessage::NeedsPrivilege { path, reason }) => {
+                    self.input.clear();
+                    self.status = Some(format!(
+                        "Permission denied removing {path}: {reason}.\nEnter administrator password to retry."
+                    ));
+                    self.mode = Mode::RootPassword(index, PendingOperation::Uninstall);
+                    return;
                 }
                 Ok(OperationMessage::Finished(result)) => {
                     self.finish_operation(index, operation, result);
@@ -1685,7 +1706,12 @@ impl TuiApp {
             PendingOperation::Update => "Update",
             PendingOperation::Uninstall => "Uninstall",
         };
-        let instructions = format!("{action} confirmed. Enter your root password for {name}.");
+        let instructions = self
+            .status
+            .as_ref()
+            .filter(|status| status.starts_with("Permission denied removing "))
+            .cloned()
+            .unwrap_or_else(|| format!("{action} confirmed. Enter your root password for {name}."));
         let area = content_dialog_area(
             frame.area(),
             "Administrator password",
@@ -1707,7 +1733,10 @@ impl TuiApp {
                 Constraint::Length(1),
             ])
             .split(inner);
-        frame.render_widget(Paragraph::new(instructions), chunks[0]);
+        frame.render_widget(
+            Paragraph::new(instructions).wrap(Wrap { trim: false }),
+            chunks[0],
+        );
         let masked = "*".repeat(self.input.chars().count());
         let input = Paragraph::new(format!("> {masked}"))
             .block(Block::default().borders(Borders::ALL).title("Password"))
@@ -3483,7 +3512,7 @@ mod tests {
         let mut app = TuiApp {
             catalog,
             selected: 0,
-            mode: Mode::RootPassword(0, PendingOperation::Update),
+            mode: Mode::RootPassword(0, PendingOperation::Uninstall),
             resizing_panels: false,
             input: "secret".to_string(),
             override_input: String::new(),
@@ -3495,7 +3524,10 @@ mod tests {
             detail_scroll: 0,
             details_tab: DetailsTab::Overview,
             log_scroll: 0,
-            status: None,
+            status: Some(
+                "Permission denied removing /Applications/Fovelle.app: read-only.\nEnter administrator password to retry."
+                    .to_string(),
+            ),
             should_quit: false,
             restart_after_update: false,
             operation_receiver: None,
@@ -3516,6 +3548,11 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(content.contains("Administrator password"));
+        assert!(content.contains("Permission denied"));
+        assert!(
+            content.contains("administrator password to retry"),
+            "{content:?}"
+        );
         assert!(content.contains("******"));
         assert!(!content.contains("secret"));
     }
