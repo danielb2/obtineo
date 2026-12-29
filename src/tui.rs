@@ -3980,7 +3980,12 @@ mod tests {
         ));
         assert_eq!(app.catalog.github_token.as_deref(), Some("secret-token-r"));
         let path = directory.join("config.toml");
-        let loaded = catalog::load_from(&path).unwrap();
+        let loaded = catalog::load_from_paths(
+            &path,
+            &directory.join("metadata.toml"),
+            &directory.join("catalog.json"),
+        )
+        .unwrap();
         assert_eq!(loaded.github_token.as_deref(), Some("secret-token-r"));
         assert_eq!(loaded.active_profile, "Alpine");
         assert_eq!(loaded.apps[0].name, "alpine-only");
@@ -3989,7 +3994,12 @@ mod tests {
         assert!(matches!(app.mode, Mode::SettingsToken));
         app.input.clear();
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let loaded = catalog::load_from(&path).unwrap();
+        let loaded = catalog::load_from_paths(
+            &path,
+            &directory.join("metadata.toml"),
+            &directory.join("catalog.json"),
+        )
+        .unwrap();
         assert_eq!(loaded.github_token, None);
 
         app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
@@ -4002,7 +4012,12 @@ mod tests {
         assert_eq!(app.catalog.active_profile, "Workstation");
         assert_eq!(app.catalog.apps.len(), 1);
         assert_eq!(app.catalog.apps[0].url, OBTINEO_REPOSITORY_URL);
-        let loaded = catalog::load_from(&path).unwrap();
+        let loaded = catalog::load_from_paths(
+            &path,
+            &directory.join("metadata.toml"),
+            &directory.join("catalog.json"),
+        )
+        .unwrap();
         assert_eq!(loaded.active_profile, "Workstation");
         assert_eq!(loaded.profiles.len(), 3);
         let workstation = loaded
@@ -4017,7 +4032,12 @@ mod tests {
         app.input = "Laptop".to_string();
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.catalog.active_profile, "Laptop");
-        let loaded = catalog::load_from(&path).unwrap();
+        let loaded = catalog::load_from_paths(
+            &path,
+            &directory.join("metadata.toml"),
+            &directory.join("catalog.json"),
+        )
+        .unwrap();
         assert_eq!(loaded.active_profile, "Laptop");
         assert!(loaded
             .profiles
@@ -4031,7 +4051,12 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         assert_eq!(app.catalog.profiles.len(), 2);
         assert_eq!(app.catalog.active_profile, "macOS");
-        let loaded = catalog::load_from(&path).unwrap();
+        let loaded = catalog::load_from_paths(
+            &path,
+            &directory.join("metadata.toml"),
+            &directory.join("catalog.json"),
+        )
+        .unwrap();
         assert_eq!(loaded.profiles.len(), 2);
         assert_eq!(loaded.active_profile, "macOS");
 
@@ -4629,7 +4654,12 @@ mod tests {
             app.catalog.apps[0].preferred_installation_method.as_deref(),
             Some("Homebrew")
         );
-        let loaded = catalog::load_from(&directory.join("config.toml")).unwrap();
+        let loaded = catalog::load_from_paths(
+            &directory.join("config.toml"),
+            &directory.join("metadata.toml"),
+            &directory.join("catalog.json"),
+        )
+        .unwrap();
         assert_eq!(
             loaded.apps[0].preferred_installation_method.as_deref(),
             Some("Homebrew")
