@@ -767,9 +767,12 @@ fn detect_installed_version_inner(app: &mut TrackedApp) -> Result<Option<String>
     if let Some(installation) = detect_package_installation(app) {
         app.installation_method = Some(installation.manager.label().to_string());
         app.package_latest_version = installation.latest_version.clone();
-        app.installation_path =
-            detect_package_install_path(installation.manager, &installation.name)
-                .or_else(|| detect_executable_path(app));
+        app.installation_path = detect_package_install_path(
+            installation.manager,
+            &installation.name,
+            app.executable.as_deref(),
+        )
+        .or_else(|| detect_executable_path(app));
         if let Some(version) = installation.version {
             return Ok(Some(version));
         }
@@ -834,7 +837,14 @@ fn detect_executable_path(app: &TrackedApp) -> Option<String> {
         .filter(|path| !path.is_empty())
 }
 
-fn detect_package_install_path(manager: PackageManager, name: &str) -> Option<String> {
+fn detect_package_install_path(
+    manager: PackageManager,
+    name: &str,
+    executable: Option<&str>,
+) -> Option<String> {
+    if manager == PackageManager::Apk {
+        return apk_install_path(name, executable);
+    }
     let (program, args): (&str, Vec<&str>) = match manager {
         PackageManager::Homebrew => ("brew", vec!["--prefix", name]),
         PackageManager::Mise => ("mise", vec!["where", name]),
@@ -846,6 +856,27 @@ fn detect_package_install_path(manager: PackageManager, name: &str) -> Option<St
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .filter(|path| !path.is_empty())
+}
+
+fn apk_install_path(name: &str, executable: Option<&str>) -> Option<String> {
+    let output = run_command_quiet("apk", &["info", "-L", name], false).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let executable = executable
+        .and_then(|value| Path::new(value).file_name())
+        .or_else(|| Path::new(name).file_name())?;
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|path| {
+            Path::new(path)
+                .file_name()
+                .is_some_and(|file_name| file_name == executable)
+                && Path::new(path).is_absolute()
+        })
+        .map(str::to_string)
 }
 
 #[cfg(target_os = "macos")]
@@ -2238,6 +2269,25 @@ mod tests {
         }
     }
 
+    struct PathGuard(Option<std::ffi::OsString>);
+
+    impl PathGuard {
+        fn set(paths: &std::ffi::OsStr) -> Self {
+            let previous = std::env::var_os("PATH");
+            std::env::set_var("PATH", paths);
+            Self(previous)
+        }
+    }
+
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("PATH", value),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+
     #[test]
     fn log_entries_use_local_timestamps() {
         let nanos = SystemTime::now()
@@ -2664,6 +2714,54 @@ mod tests {
 
         app.preferred_installation_method = Some("GitHub release asset".to_string());
         assert!(package_managers_for_app(&app).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apk_installation_path_comes_from_apk_not_path_executable() {
+        let _env_guard = crate::catalog::STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory = scratch_dir("apk-install-path");
+        let apk_bin = directory.join("apk-bin");
+        let path_bin = directory.join("path-bin");
+        fs::create_dir_all(&apk_bin).unwrap();
+        fs::create_dir_all(&path_bin).unwrap();
+        let apk = apk_bin.join("apk");
+        fs::write(
+            &apk,
+            "#!/bin/sh\ncase \"$*\" in\n  \"info -L fish\") printf '/usr/bin/fish\\n/etc/fish/config.fish\\n' ;;\nesac\n",
+        )
+        .unwrap();
+        make_executable(&apk).unwrap();
+        let path_fish = path_bin.join("fish");
+        fs::write(&path_fish, "#!/bin/sh\nprintf 'fish, version 4.10.0\\n'\n").unwrap();
+        make_executable(&path_fish).unwrap();
+        let paths = std::env::join_paths([
+            &apk_bin,
+            &path_bin,
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ])
+        .unwrap();
+        let _paths = PathGuard::set(&paths);
+
+        let package_path = detect_package_install_path(PackageManager::Apk, "fish", Some("fish"));
+        let executable_path = detect_executable_path(&TrackedApp {
+            executable: Some("fish".to_string()),
+            ..TrackedApp::new(
+                "fish-shell".to_string(),
+                "https://github.com/fish-shell/fish-shell".to_string(),
+                None,
+            )
+        });
+
+        assert_eq!(package_path.as_deref(), Some("/usr/bin/fish"));
+        assert_eq!(
+            executable_path.as_deref(),
+            Some(path_fish.to_str().unwrap())
+        );
+        fs::remove_dir_all(directory).ok();
     }
 
     #[cfg(unix)]
