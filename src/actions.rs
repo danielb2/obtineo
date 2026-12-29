@@ -749,6 +749,7 @@ where
 }
 
 pub fn detect_installed_version(app: &mut TrackedApp) -> Result<Option<String>, String> {
+    app.installation_path = None;
     let result = detect_installed_version_inner(app);
     // Cache the latest version for every manager that is actually on PATH.
     // Missing managers are skipped by detect_package_latest without logging.
@@ -760,11 +761,20 @@ fn detect_installed_version_inner(app: &mut TrackedApp) -> Result<Option<String>
     if let Some(installation) = detect_package_installation(app) {
         app.installation_method = Some(installation.manager.label().to_string());
         app.package_latest_version = installation.latest_version.clone();
+        app.installation_path =
+            detect_package_install_path(installation.manager, &installation.name)
+                .or_else(|| detect_executable_path(app));
         if let Some(version) = installation.version {
             return Ok(Some(version));
         }
     } else {
         app.installation_method = Some("GitHub release asset".to_string());
+        app.installation_path = detect_executable_path(app);
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(path) = detect_macos_app_path(app) {
+        app.installation_path = Some(path);
     }
 
     #[cfg(target_os = "macos")]
@@ -805,14 +815,46 @@ fn detect_installed_version_inner(app: &mut TrackedApp) -> Result<Option<String>
     Ok(None)
 }
 
+fn detect_executable_path(app: &TrackedApp) -> Option<String> {
+    let executable = app.executable.as_deref()?.trim();
+    if executable.is_empty() {
+        return None;
+    }
+    let output = run_command_quiet("which", &[executable], false).ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|path| !path.is_empty())
+}
+
+fn detect_package_install_path(manager: PackageManager, name: &str) -> Option<String> {
+    let (program, args): (&str, Vec<&str>) = match manager {
+        PackageManager::Homebrew => ("brew", vec!["--prefix", name]),
+        PackageManager::Mise => ("mise", vec!["where", name]),
+        _ => return None,
+    };
+    let output = run_command_quiet(program, &args, false).ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|path| !path.is_empty())
+}
+
 #[cfg(target_os = "macos")]
 fn detect_macos_app_version(app: &TrackedApp) -> Option<String> {
+    detect_macos_app_path(app).and_then(|path| read_app_version(Path::new(&path)))
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_app_path(app: &TrackedApp) -> Option<String> {
     let names = app_bundle_names(app);
     for directory in macos_app_directories() {
         for name in &names {
             let bundle = directory.join(format!("{name}.app"));
-            if let Some(version) = read_app_version(&bundle) {
-                return Some(version);
+            if bundle.is_dir() {
+                return Some(bundle.display().to_string());
             }
         }
     }
@@ -841,10 +883,9 @@ fn detect_macos_app_version(app: &TrackedApp) -> Option<String> {
             if bundle_names
                 .iter()
                 .any(|name| normalized_names.contains(&normalize_app_name(name)))
+                && path.is_dir()
             {
-                if let Some(version) = read_app_version(&path) {
-                    return Some(version);
-                }
+                return Some(path.display().to_string());
             }
         }
     }

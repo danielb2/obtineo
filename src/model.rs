@@ -10,6 +10,17 @@ pub fn default_version_flag() -> String {
     "--version".to_string()
 }
 
+pub fn system_profile_name() -> String {
+    std::process::Command::new("uname")
+        .arg("-s")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| std::env::consts::OS.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PackageManagerVersion {
@@ -43,6 +54,8 @@ pub struct TrackedApp {
     #[serde(default)]
     pub package_name: Option<String>,
     #[serde(default)]
+    pub installation_path: Option<String>,
+    #[serde(default)]
     pub package_manager_versions: Vec<PackageManagerVersion>,
     #[serde(default)]
     pub release_notes: Option<String>,
@@ -72,6 +85,7 @@ impl TrackedApp {
             installation_method: None,
             preferred_installation_method: None,
             package_name: None,
+            installation_path: None,
             package_manager_versions: Vec::new(),
             release_notes: None,
             project_description: None,
@@ -117,6 +131,17 @@ pub struct Catalog {
     pub github_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_panel_percent: Option<u16>,
+    #[serde(default)]
+    pub apps: Vec<TrackedApp>,
+    #[serde(default)]
+    pub active_profile: String,
+    #[serde(default)]
+    pub profiles: Vec<AppProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppProfile {
+    pub name: String,
     #[serde(default)]
     pub apps: Vec<TrackedApp>,
 }

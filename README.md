@@ -36,17 +36,23 @@ obtineo -v
 
 Press `?` at any time for the shortcut list. The top bar also shows `| ? for help`.
 
-- `[q]uit`: quit
+- `[q]uit` or `Ctrl+D`: quit from any screen
 - `[a]dd`: open the add-application dialog
 - `[e]dit`: edit URL, executable, version flag, installed-version override, installation method, and package-name override separately
 - `[U]ninstall`: uninstall the selected software after confirmation (keeps it tracked)
 - `[u]pdate`: update after confirmation
 - `[x] delete` or Delete: delete the app from Obtineo after confirmation
-- `[s]ettings`: open settings and edit the GitHub token
+- `[s]ettings`: choose the active app profile and edit the GitHub token
 - `[l]og`: open the top-level Obtineo activity log
 - `c`: check the selected application
 - `C` (or `r`): check all enabled applications
 - `d`: disable or enable the selected application
+- `n` in Settings: create a profile with an empty app list
+- `r` in Settings: rename the active profile
+- `x` in Settings: delete the active profile after confirmation (one profile must remain)
+- `j` / `k` or arrow keys in Settings: move focus between Profile and GitHub token
+- `Enter` in Settings: open the focused item; Profile opens the profile selector and GitHub token opens its editor
+- `Esc` in Settings: remove focus; press it again with nothing focused to close Settings
 - `j` / `k` or arrow keys: move between applications
 - `J` / `K`: scroll the details/right pane
 - `Tab`: switch between Overview, Release notes, and Logs in the details pane
@@ -101,6 +107,7 @@ manager’s native upgrade command. Otherwise, Obtineo downloads the selected
 GitHub release asset. The detected or explicitly selected method is shown as
 `installation` in Overview, together with the latest version reported by every
 supported manager present on `PATH`; missing managers are skipped silently.
+Overview also shows the detected installation path when Obtineo can resolve it.
 
 ## Update behavior
 
@@ -108,7 +115,18 @@ Obtineo uses GitHub’s API. It tries the latest release first, then tags, then
 commits, so repositories without release assets can still be tracked. Release
 assets are scored using the current OS and CPU architecture.
 
-Press `s` to open Settings and enter a GitHub token. The token is saved as
+The dashboard header shows the active profile. Press `s` to open Settings. The
+Settings list starts with Profile focused; use `j` / `k` or arrow keys to move
+the highlight and Enter to select an item. Profile opens the profile dropdown,
+where Up/Down or `j` / `k` change the selection and Enter activates it. Press
+`n` while Profile is focused to create an empty profile, `r` to rename it, or `x`
+to delete it after confirmation (at least one profile must remain). Select the
+GitHub token item to edit it; Escape leaves the editor with its item focused,
+Escape again removes that focus, and a third Escape closes Settings. The default profile name and new
+profile-name suggestion come from `uname -s` (with a platform-name fallback);
+the suggested name is made unique when needed. Add, edit, disable, and delete
+apps as usual to change the selected profile's app list. Profiles keep their app
+settings independent. The token is saved as
 `github_token` in `config.toml`; enter an empty value and press Enter to clear
 it. Saved tokens take precedence over `GITHUB_TOKEN` and `GH_TOKEN`. If no
 saved or environment token exists, Obtineo uses `gh auth token` when GitHub CLI

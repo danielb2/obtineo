@@ -2,11 +2,12 @@ use crate::actions;
 use crate::catalog;
 use crate::checker;
 use crate::model::{
-    is_newer, parse_add_input, Catalog, PackageManagerVersion, TrackedApp, ADD_USAGE,
+    is_newer, parse_add_input, system_profile_name, AppProfile, Catalog, PackageManagerVersion,
+    TrackedApp, ADD_USAGE,
 };
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, MouseButton,
-    MouseEvent, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -119,11 +120,16 @@ fn run_loop(
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 enum Mode {
     Normal,
     Add,
-    Settings,
+    Settings(Option<SettingsField>),
+    SettingsToken,
+    CreateProfile,
+    RenameProfile,
+    ConfirmDeleteProfile(String),
+    SelectProfile(usize),
     EditApp(usize),
     EditInstallationMethod(usize, String),
     SelectInstallationMethod(usize),
@@ -137,7 +143,7 @@ enum Mode {
     Help,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingOperation {
     Update,
     Uninstall,
@@ -155,9 +161,16 @@ enum CheckMessage {
         detected: Option<String>,
         package_latest_version: Option<String>,
         installation_method: Option<String>,
+        installation_path: Option<String>,
         package_manager_versions: Vec<PackageManagerVersion>,
         result: Result<checker::CheckResult, String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsField {
+    Profile,
+    Token,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,8 +217,10 @@ struct TuiApp {
 
 impl TuiApp {
     fn new() -> Result<Self, String> {
+        let mut catalog = catalog::load()?;
+        refresh_obtineo_version(&mut catalog);
         let mut app = Self {
-            catalog: catalog::load()?,
+            catalog,
             selected: 0,
             mode: Mode::Normal,
             resizing_panels: false,
@@ -241,10 +256,19 @@ impl TuiApp {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return;
+        }
         match self.mode.clone() {
             Mode::Normal => self.handle_normal_key(key),
             Mode::Add | Mode::EditApp(_) => self.handle_input_key(key),
-            Mode::Settings => self.handle_settings_key(key),
+            Mode::Settings(focus) => self.handle_settings_key(key, focus),
+            Mode::SettingsToken => self.handle_settings_token_key(key),
+            Mode::CreateProfile => self.handle_create_profile_key(key),
+            Mode::RenameProfile => self.handle_rename_profile_key(key),
+            Mode::ConfirmDeleteProfile(name) => self.handle_confirm_delete_profile_key(key, name),
+            Mode::SelectProfile(index) => self.handle_select_profile_key(key, index),
             Mode::EditInstallationMethod(index, selection) => {
                 self.handle_edit_installation_method_key(key, index, selection)
             }
@@ -278,6 +302,40 @@ impl TuiApp {
         // Crossterm has already normalized mouse coordinates to zero-based values.
         let column = mouse.column;
         let row = mouse.row;
+        if let Mode::SelectProfile(selected) = self.mode {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                let area = profile_dialog_area(terminal_area, self.catalog.profiles.len());
+                let inner = Block::default().borders(Borders::ALL).inner(area);
+                if rect_contains(inner, column, row) {
+                    let offset =
+                        profile_scroll_offset(selected, self.catalog.profiles.len(), inner.height);
+                    let profile_index = offset + row.saturating_sub(inner.y) as usize;
+                    if profile_index < self.catalog.profiles.len() {
+                        self.activate_profile(profile_index);
+                        self.return_to_settings(SettingsField::Profile);
+                    }
+                }
+            }
+            return;
+        }
+        if matches!(&self.mode, Mode::Settings(_) | Mode::SettingsToken) {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                let (_, chunks) = self.settings_dialog_rects(terminal_area);
+                if rect_contains(chunks[1], column, row) {
+                    let row = row.saturating_sub(chunks[1].y) as usize;
+                    let field = if row == 0 {
+                        SettingsField::Profile
+                    } else {
+                        SettingsField::Token
+                    };
+                    self.focus_settings_item(field);
+                    self.activate_settings_item(field);
+                } else if rect_contains(chunks[3], column, row) {
+                    self.mode = Mode::SettingsToken;
+                }
+            }
+            return;
+        }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             self.resizing_panels =
                 matches!(&self.mode, Mode::Normal) && on_panel_divider(list_area, column, row);
@@ -377,7 +435,7 @@ impl TuiApp {
             }
             KeyCode::Char('s') => {
                 self.input = self.catalog.github_token.clone().unwrap_or_default();
-                self.mode = Mode::Settings;
+                self.focus_settings_item(SettingsField::Profile);
                 self.status = None;
             }
             KeyCode::Char('e') => {
@@ -427,18 +485,309 @@ impl TuiApp {
         }
     }
 
-    fn handle_settings_key(&mut self, key: KeyEvent) {
+    fn handle_settings_key(&mut self, key: KeyEvent, focus: Option<SettingsField>) {
         match key.code {
             KeyCode::Esc => {
-                self.mode = Mode::Normal;
-                self.input.clear();
-                self.status = None;
+                if focus.is_some() {
+                    self.mode = Mode::Settings(None);
+                } else {
+                    self.mode = Mode::Normal;
+                    self.input.clear();
+                    self.status = None;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.focus_settings_item(SettingsField::Profile);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.focus_settings_item(SettingsField::Token);
+            }
+            KeyCode::Enter => {
+                if let Some(field) = focus {
+                    self.activate_settings_item(field);
+                }
+            }
+            KeyCode::Tab => {
+                self.focus_settings_item(match focus {
+                    Some(SettingsField::Profile) => SettingsField::Token,
+                    Some(SettingsField::Token) | None => SettingsField::Profile,
+                });
+            }
+            KeyCode::Char('n') if focus == Some(SettingsField::Profile) => {
+                self.input = self.new_profile_name();
+                self.mode = Mode::CreateProfile;
+            }
+            KeyCode::Char('r') if focus == Some(SettingsField::Profile) => {
+                self.input = self.catalog.active_profile.clone();
+                self.mode = Mode::RenameProfile;
+            }
+            KeyCode::Char('x') if focus == Some(SettingsField::Profile) => {
+                if self.catalog.profiles.len() <= 1 {
+                    self.status = Some("At least one profile must remain.".to_string());
+                } else {
+                    self.mode = Mode::ConfirmDeleteProfile(self.catalog.active_profile.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_settings_item(&mut self, field: SettingsField) {
+        match field {
+            SettingsField::Profile => {
+                let index = self
+                    .catalog
+                    .profiles
+                    .iter()
+                    .position(|profile| profile.name == self.catalog.active_profile)
+                    .unwrap_or(0);
+                self.mode = Mode::SelectProfile(index);
+            }
+            SettingsField::Token => self.mode = Mode::SettingsToken,
+        }
+    }
+
+    fn new_profile_name(&self) -> String {
+        let base_name = system_profile_name();
+        if !self
+            .catalog
+            .profiles
+            .iter()
+            .any(|profile| profile.name.eq_ignore_ascii_case(&base_name))
+        {
+            return base_name;
+        }
+        let mut suffix = 2;
+        loop {
+            let candidate = format!("{base_name} {suffix}");
+            if !self
+                .catalog
+                .profiles
+                .iter()
+                .any(|profile| profile.name.eq_ignore_ascii_case(&candidate))
+            {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
+    fn return_to_settings(&mut self, focus: SettingsField) {
+        self.focus_settings_item(focus);
+    }
+
+    fn focus_settings_item(&mut self, focus: SettingsField) {
+        self.mode = Mode::Settings(Some(focus));
+    }
+
+    fn handle_settings_token_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Tab => {
+                self.focus_settings_item(SettingsField::Token);
             }
             KeyCode::Enter => self.finish_settings(),
             KeyCode::Backspace => {
                 self.input.pop();
             }
             KeyCode::Char(character) => self.input.push(character),
+            _ => {}
+        }
+    }
+
+    fn handle_select_profile_key(&mut self, key: KeyEvent, index: usize) {
+        let profile_count = self.catalog.profiles.len();
+        if profile_count == 0 {
+            self.return_to_settings(SettingsField::Profile);
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.return_to_settings(SettingsField::Profile),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.mode = Mode::SelectProfile(index.saturating_sub(1));
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.mode = Mode::SelectProfile((index + 1).min(profile_count - 1));
+            }
+            KeyCode::Enter => {
+                self.activate_profile(index);
+                self.return_to_settings(SettingsField::Profile);
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_profile(&mut self, next: usize) {
+        if next >= self.catalog.profiles.len() {
+            return;
+        }
+        let current = self
+            .catalog
+            .profiles
+            .iter()
+            .position(|profile| profile.name == self.catalog.active_profile)
+            .unwrap_or(0);
+        if current == next {
+            return;
+        }
+        self.check_receiver = None;
+        if let Some(profile) = self.catalog.profiles.get_mut(current) {
+            profile.apps = self.catalog.apps.clone();
+        }
+        let previous_profiles = self.catalog.profiles.clone();
+        let previous_name = self.catalog.active_profile.clone();
+        let previous_apps = self.catalog.apps.clone();
+        self.catalog.active_profile = self.catalog.profiles[next].name.clone();
+        self.catalog.apps = self.catalog.profiles[next].apps.clone();
+        self.selected = 0;
+        match self.save_catalog() {
+            Ok(()) => {
+                self.start_check((0..self.catalog.apps.len()).collect());
+                self.status = Some(format!("Active profile: {}.", self.catalog.active_profile));
+            }
+            Err(error) => {
+                self.catalog.profiles = previous_profiles;
+                self.catalog.active_profile = previous_name;
+                self.catalog.apps = previous_apps;
+                self.status = Some(error);
+            }
+        }
+    }
+
+    fn handle_create_profile_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.input = self.catalog.github_token.clone().unwrap_or_default();
+                self.focus_settings_item(SettingsField::Profile);
+            }
+            KeyCode::Enter => {
+                let name = self.input.trim().to_string();
+                if name.is_empty() {
+                    self.status = Some("Profile name cannot be empty.".to_string());
+                    return;
+                }
+                if self
+                    .catalog
+                    .profiles
+                    .iter()
+                    .any(|profile| profile.name.eq_ignore_ascii_case(&name))
+                {
+                    self.status = Some(format!("Profile '{name}' already exists."));
+                    return;
+                }
+                self.catalog.profiles.push(AppProfile {
+                    name: name.clone(),
+                    apps: Vec::new(),
+                });
+                self.catalog.active_profile = name.clone();
+                self.catalog.apps.clear();
+                self.check_receiver = None;
+                self.selected = 0;
+                self.input = self.catalog.github_token.clone().unwrap_or_default();
+                self.return_to_settings(SettingsField::Profile);
+                self.start_check(Vec::new());
+                self.status = match self.save_catalog() {
+                    Ok(()) => Some(format!("Created and selected profile '{name}'.")),
+                    Err(error) => Some(error),
+                };
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(character) => self.input.push(character),
+            _ => {}
+        }
+    }
+
+    fn handle_rename_profile_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.input = self.catalog.github_token.clone().unwrap_or_default();
+                self.return_to_settings(SettingsField::Profile);
+            }
+            KeyCode::Enter => {
+                let name = self.input.trim().to_string();
+                let old_name = self.catalog.active_profile.clone();
+                if name.is_empty() {
+                    self.status = Some("Profile name cannot be empty.".to_string());
+                    return;
+                }
+                if self.catalog.profiles.iter().any(|profile| {
+                    profile.name != old_name && profile.name.eq_ignore_ascii_case(&name)
+                }) {
+                    self.status = Some(format!("Profile '{name}' already exists."));
+                    return;
+                }
+                if let Some(profile) = self
+                    .catalog
+                    .profiles
+                    .iter_mut()
+                    .find(|profile| profile.name == old_name)
+                {
+                    profile.name = name.clone();
+                }
+                self.catalog.active_profile = name.clone();
+                self.input = self.catalog.github_token.clone().unwrap_or_default();
+                self.focus_settings_item(SettingsField::Profile);
+                self.status = match self.save_catalog() {
+                    Ok(()) => Some(format!("Renamed profile to '{name}'.")),
+                    Err(error) => {
+                        self.catalog.active_profile = old_name.clone();
+                        if let Some(profile) = self
+                            .catalog
+                            .profiles
+                            .iter_mut()
+                            .find(|profile| profile.name == name)
+                        {
+                            profile.name = old_name;
+                        }
+                        Some(error)
+                    }
+                };
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(character) => self.input.push(character),
+            _ => {}
+        }
+    }
+
+    fn handle_confirm_delete_profile_key(&mut self, key: KeyEvent, name: String) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n') => {
+                self.return_to_settings(SettingsField::Profile);
+            }
+            KeyCode::Char('y') => {
+                let Some(index) = self
+                    .catalog
+                    .profiles
+                    .iter()
+                    .position(|profile| profile.name == name)
+                else {
+                    self.return_to_settings(SettingsField::Profile);
+                    return;
+                };
+                let removed = self.catalog.profiles.remove(index);
+                let previous_profile = self.catalog.active_profile.clone();
+                let previous_apps = std::mem::take(&mut self.catalog.apps);
+                self.check_receiver = None;
+                self.catalog.active_profile = self.catalog.profiles[0].name.clone();
+                self.catalog.apps = self.catalog.profiles[0].apps.clone();
+                self.selected = 0;
+                self.return_to_settings(SettingsField::Profile);
+                self.status = match self.save_catalog() {
+                    Ok(()) => {
+                        self.start_check((0..self.catalog.apps.len()).collect());
+                        Some(format!("Deleted profile '{name}'."))
+                    }
+                    Err(error) => {
+                        self.catalog.profiles.insert(index, removed);
+                        self.catalog.active_profile = previous_profile;
+                        self.catalog.apps = previous_apps;
+                        Some(error)
+                    }
+                };
+            }
             _ => {}
         }
     }
@@ -455,8 +804,11 @@ impl TuiApp {
         self.mode = Mode::Normal;
         self.input.clear();
         self.status = Some(match save_result {
-            Ok(()) if token.is_some() => "GitHub token saved. Press C to check all.".to_string(),
-            Ok(()) => "GitHub token cleared. Press C to check all.".to_string(),
+            Ok(()) if token.is_some() => format!(
+                "GitHub token saved. Active profile: {}.",
+                self.catalog.active_profile
+            ),
+            Ok(()) => format!("Active profile: {}.", self.catalog.active_profile),
             Err(error) => format!("Could not save GitHub token: {error}"),
         });
     }
@@ -981,6 +1333,7 @@ impl TuiApp {
                             detected,
                             package_latest_version: app.package_latest_version.clone(),
                             installation_method: app.installation_method.clone(),
+                            installation_path: app.installation_path.clone(),
                             package_manager_versions: app.package_manager_versions.clone(),
                             result,
                         })
@@ -1013,6 +1366,7 @@ impl TuiApp {
                     detected,
                     package_latest_version,
                     installation_method,
+                    installation_path,
                     package_manager_versions,
                     result,
                 }) => {
@@ -1021,6 +1375,7 @@ impl TuiApp {
                         app.detected_version = detected;
                         app.package_latest_version = package_latest_version;
                         app.installation_method = installation_method;
+                        app.installation_path = installation_path;
                         app.package_manager_versions = package_manager_versions;
                         match result {
                             Ok(check) => {
@@ -1234,6 +1589,7 @@ impl TuiApp {
                             target.detected_version = version;
                             target.package_latest_version = app.package_latest_version.clone();
                             target.installation_method = app.installation_method.clone();
+                            target.installation_path = app.installation_path.clone();
                             target.package_manager_versions = app.package_manager_versions.clone();
                         }
                     }
@@ -1374,8 +1730,9 @@ impl TuiApp {
             .filter(|app| app.update_available())
             .count();
         let header = Paragraph::new(format!(
-            "Obtineo v{}  |  {} tracked  |  {update_count} updates available  | ? for help",
+            "Obtineo v{}  |  profile: {}  |  {} tracked  |  {update_count} updates available  | ? for help",
             env!("CARGO_PKG_VERSION"),
+            self.catalog.active_profile,
             self.catalog.apps.len()
         ))
         .style(Style::default().fg(Color::Cyan))
@@ -1512,8 +1869,112 @@ impl TuiApp {
             self.draw_operation_dialog(frame, index, operation);
             return;
         }
-        if matches!(&self.mode, Mode::Settings) {
+        if matches!(&self.mode, Mode::Settings(_) | Mode::SettingsToken) {
             self.draw_settings_dialog(frame);
+            return;
+        }
+        if let Mode::SelectProfile(selected) = self.mode.clone() {
+            let profile_count = self.catalog.profiles.len();
+            let area = profile_dialog_area(frame.area(), profile_count);
+            let title = format!(
+                "Select profile ({}/{}) — j/k move, Enter select, Esc cancel",
+                selected + 1,
+                profile_count
+            );
+            let block = Block::default().borders(Borders::ALL).title(title);
+            let inner = block.inner(area);
+            frame.render_widget(Clear, area);
+            frame.render_widget(block, area);
+
+            let offset = profile_scroll_offset(selected, profile_count, inner.height);
+            let end = (offset + inner.height as usize).min(profile_count);
+            let items: Vec<ListItem> = self.catalog.profiles[offset..end]
+                .iter()
+                .map(|profile| ListItem::new(profile.name.clone()))
+                .collect();
+            let selected_row = selected.saturating_sub(offset);
+            let list = List::new(items).highlight_symbol("› ").highlight_style(
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            );
+            frame.render_widget(Clear, inner);
+            let mut state = ListState::default();
+            state.select(Some(selected_row));
+            frame.render_stateful_widget(list, inner, &mut state);
+
+            if profile_count > inner.height as usize {
+                let scrollbar_x = inner.x + inner.width.saturating_sub(1);
+                let scrollbar = Rect::new(scrollbar_x, inner.y, 1, inner.height);
+                frame.render_widget(
+                    Paragraph::new("·".repeat(scrollbar.height as usize))
+                        .style(Style::default().fg(Color::DarkGray)),
+                    scrollbar,
+                );
+                let thumb_size =
+                    ((inner.height as usize * inner.height as usize) / profile_count).max(1) as u16;
+                let max_offset = profile_count.saturating_sub(inner.height as usize);
+                let thumb_y = (offset * (inner.height as usize - thumb_size as usize))
+                    .checked_div(max_offset)
+                    .unwrap_or(0) as u16;
+                let thumb = Rect::new(scrollbar.x, scrollbar.y + thumb_y, 1, thumb_size);
+                frame.render_widget(
+                    Paragraph::new("█".repeat(thumb.height as usize))
+                        .style(Style::default().fg(Color::Cyan)),
+                    thumb,
+                );
+            }
+            return;
+        }
+        if matches!(&self.mode, Mode::CreateProfile | Mode::RenameProfile) {
+            let (title, instructions) = if matches!(&self.mode, Mode::CreateProfile) {
+                (
+                    "Create profile",
+                    "Give the new profile a name. It starts with an empty app list.",
+                )
+            } else {
+                ("Rename profile", "Enter a new name for the active profile.")
+            };
+            let area = content_dialog_area(
+                frame.area(),
+                title,
+                instructions,
+                Some(self.input.as_str()),
+                "Enter save  Esc cancel",
+            );
+            let block = Block::default().borders(Borders::ALL).title(title);
+            frame.render_widget(Clear, area);
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            frame.render_widget(
+                Paragraph::new(format!("> {}", self.input))
+                    .block(Block::default().borders(Borders::ALL).title("Profile name"))
+                    .style(Style::default().fg(Color::Yellow)),
+                inner,
+            );
+            return;
+        }
+        if let Mode::ConfirmDeleteProfile(name) = self.mode.clone() {
+            let instructions = format!(
+                "Delete profile '{name}' and its app list?\nThis cannot be undone. Another profile will become active."
+            );
+            let area = content_dialog_area(
+                frame.area(),
+                "Delete profile",
+                &instructions,
+                None,
+                "y confirm  n / Esc cancel",
+            );
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title("Delete profile");
+            let inner = block.inner(area);
+            frame.render_widget(Clear, area);
+            frame.render_widget(block, area);
+            frame.render_widget(
+                Paragraph::new(instructions).wrap(Wrap { trim: false }),
+                inner,
+            );
             return;
         }
         if matches!(&self.mode, Mode::LogView) {
@@ -1531,8 +1992,13 @@ impl TuiApp {
                 Some(self.input.clone()),
                 "Enter save  Esc cancel".to_string(),
             ),
-            Mode::EditApp(_)
-            | Mode::Settings
+            Mode::CreateProfile
+            | Mode::RenameProfile
+            | Mode::EditApp(_)
+            | Mode::Settings(_)
+            | Mode::SettingsToken
+            | Mode::ConfirmDeleteProfile(_)
+            | Mode::SelectProfile(_)
             | Mode::RootPassword(_, _)
             | Mode::Working(_, _)
             | Mode::LogView
@@ -1660,38 +2126,120 @@ impl TuiApp {
         }
     }
 
-    fn draw_settings_dialog(&mut self, frame: &mut Frame) {
-        let instructions =
-            "GitHub token (stored in config.toml)\nEmpty input clears the saved token.";
-        let area = content_dialog_area(
-            frame.area(),
-            "Settings",
-            instructions,
-            Some(self.input.as_str()),
-            "Enter save  Esc cancel",
+    fn settings_dialog_rects(&self, terminal_area: Rect) -> (Rect, [Rect; 5]) {
+        let editing_token = matches!(self.mode, Mode::SettingsToken);
+        let focus = match self.mode {
+            Mode::Settings(focus) => focus,
+            Mode::SettingsToken => Some(SettingsField::Token),
+            _ => None,
+        };
+        let instructions = format!(
+            "Active profile: [{}]\n\nj/k or arrow keys navigate; Enter selects. Profile actions: n new, r rename, x delete. GitHub token: Enter to edit; empty input clears it.",
+            self.catalog.active_profile
         );
-        let block = Block::default().borders(Borders::ALL).title("Settings");
-        let inner = block.inner(area);
-        frame.render_widget(Clear, area);
-        frame.render_widget(block, area);
+        let controls = if editing_token {
+            "Enter save  Tab/Esc return to menu; click a menu item to select"
+        } else if focus.is_some() {
+            "Enter select  j/k navigate  Esc unfocus; click to select"
+        } else {
+            "j/k focus  Enter select  Esc close; click to select"
+        };
+        let standard_area = content_dialog_area(
+            terminal_area,
+            "Settings",
+            &instructions,
+            Some(self.input.as_str()),
+            controls,
+        );
+        let area = centered_size(
+            terminal_area,
+            standard_area.width,
+            standard_area
+                .height
+                .saturating_add(3)
+                .min(terminal_area.height),
+        );
+        let inner = Block::default().borders(Borders::ALL).inner(area);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(1),
+                Constraint::Length(2),
+                Constraint::Length(1),
                 Constraint::Length(3),
                 Constraint::Length(1),
             ])
             .split(inner);
+        (
+            area,
+            [chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]],
+        )
+    }
+
+    fn draw_settings_dialog(&mut self, frame: &mut Frame) {
+        let focus = match self.mode {
+            Mode::Settings(focus) => focus,
+            Mode::SettingsToken => Some(SettingsField::Token),
+            _ => None,
+        };
+        let editing_token = matches!(self.mode, Mode::SettingsToken);
+        let (area, chunks) = self.settings_dialog_rects(frame.area());
+        let block = Block::default().borders(Borders::ALL).title("Settings");
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        let instructions = format!(
+            "Active profile: [{}]\n\nj/k or arrow keys navigate; Enter selects. Profile actions: n new, r rename, x delete. GitHub token: Enter to edit; empty input clears it.",
+            self.catalog.active_profile
+        );
+        let controls = if editing_token {
+            "Enter save  Tab/Esc return to menu; click a menu item to select"
+        } else if focus.is_some() {
+            "Enter select  j/k navigate  Esc unfocus; click to select"
+        } else {
+            "j/k focus  Enter select  Esc close; click to select"
+        };
         frame.render_widget(
             Paragraph::new(instructions).wrap(Wrap { trim: false }),
             chunks[0],
         );
+
+        let items = vec![
+            ListItem::new(format!("Profile: {}", self.catalog.active_profile)),
+            ListItem::new("GitHub token"),
+        ];
+        let list = List::new(items).highlight_symbol("> ").highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+        let list_area = chunks[1];
+        frame.render_widget(Clear, list_area);
+        let mut state = ListState::default();
+        match focus {
+            Some(field) => state.select(Some(match field {
+                SettingsField::Profile => 0,
+                SettingsField::Token => 1,
+            })),
+            None => state.select(None),
+        }
+        frame.render_stateful_widget(list, list_area, &mut state);
+
         let masked = "*".repeat(self.input.chars().count());
+        let token_title = if editing_token {
+            "GitHub token (editing)"
+        } else {
+            "GitHub token"
+        };
         let input = Paragraph::new(format!("> {masked}"))
-            .block(Block::default().borders(Borders::ALL).title("GitHub token"))
-            .style(Style::default().fg(Color::Yellow));
-        frame.render_widget(input, chunks[1]);
-        frame.render_widget(Paragraph::new("Enter save  Esc cancel"), chunks[2]);
+            .block(Block::default().borders(Borders::ALL).title(token_title))
+            .style(Style::default().fg(if editing_token {
+                Color::Yellow
+            } else {
+                Color::Gray
+            }));
+        frame.render_widget(input, chunks[3]);
+        frame.render_widget(Paragraph::new(controls), chunks[4]);
     }
 
     fn draw_root_password_dialog(
@@ -1949,6 +2497,33 @@ impl TuiApp {
     }
 }
 
+fn refresh_obtineo_version(catalog: &mut Catalog) {
+    for app in &mut catalog.apps {
+        if app.url == "https://github.com/danielb2/obtineo"
+            && app.executable.as_deref() == Some("obtineo")
+        {
+            app.installed_version = Some(env!("CARGO_PKG_VERSION").to_string());
+            app.detected_version = Some(env!("CARGO_PKG_VERSION").to_string());
+        }
+    }
+}
+
+const MAX_VISIBLE_PROFILES: usize = 5;
+
+fn profile_dialog_area(terminal_area: Rect, profile_count: usize) -> Rect {
+    // Show one row per profile, capped at five; borders add two rows.
+    let profile_rows = profile_count.clamp(1, MAX_VISIBLE_PROFILES) as u16;
+    let width = terminal_area.width.clamp(1, 60);
+    let height = (profile_rows + 2).min(terminal_area.height).max(1);
+    centered_size(terminal_area, width, height)
+}
+
+fn profile_scroll_offset(selected: usize, profile_count: usize, visible_rows: u16) -> usize {
+    let visible_rows = (visible_rows as usize).max(1).min(profile_count.max(1));
+    let max_offset = profile_count.saturating_sub(visible_rows);
+    selected.saturating_sub(visible_rows - 1).min(max_offset)
+}
+
 fn dashboard_layout(area: Rect, left_percent: u16) -> (Rect, Rect, Rect, Rect) {
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -2006,6 +2581,7 @@ fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
 const DETAILS_TAB_HEIGHT: u16 = 1;
 const DETAILS_TAB_TITLES: [&str; 3] = ["overview", "release notes", "logs"];
 const SHORTCUT_HELP: &str = "\
+[Ctrl+D] quit from anywhere
 [q]uit
 [a]dd
 [e]dit
@@ -2425,8 +3001,9 @@ fn overview_text(app: &TrackedApp) -> String {
         .or(app.installation_method.as_deref())
         .unwrap_or("unknown");
     let mut text = format!(
-        "{name}\n{underline}\n\n{description}\n\nurl: {}\nstatus: {status}\ninstallation: {selected_method}\ncli: {}\ninstalled: {installed}{override_note}\nlatest: {}\nlatest release date: {}",
+        "{name}\n{underline}\n\n{description}\n\nurl: {}\nstatus: {status}\ninstallation: {selected_method}\ninstallation path: {}\ncli: {}\ninstalled: {installed}{override_note}\nlatest: {}\nlatest release date: {}",
         app.url,
+        app.installation_path.as_deref().unwrap_or("not detected"),
         app.executable
             .as_deref()
             .map(|executable| format!("{executable} {}", app.version_flag))
@@ -2657,6 +3234,7 @@ mod tests {
     #[test]
     fn dashboard_shows_one_installed_version() {
         let mut catalog = Catalog::default();
+        catalog.active_profile = "macOS".to_string();
         let mut tracked = parse_add_input("https://github.com/fish-shell/fish-shell").unwrap();
         tracked.detected_version = Some("3.6.0".to_string());
         tracked.latest_version = Some("4.10.0".to_string());
@@ -2701,6 +3279,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(content.contains(&format!("Obtineo v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(content.contains("profile: macOS"));
         assert!(content.contains("----------"));
         assert!(content.contains("A friendly command line shell."));
         assert!(content.contains("url: https://github.com/fish-shell/fish-shell"));
@@ -2887,15 +3466,225 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_d_quits_from_every_mode() {
+        let modes = [
+            Mode::Normal,
+            Mode::Add,
+            Mode::Settings(Some(SettingsField::Profile)),
+            Mode::SettingsToken,
+            Mode::CreateProfile,
+            Mode::RenameProfile,
+            Mode::ConfirmDeleteProfile("Work".to_string()),
+            Mode::SelectProfile(0),
+            Mode::EditApp(0),
+            Mode::EditInstallationMethod(0, "auto".to_string()),
+            Mode::SelectInstallationMethod(0),
+            Mode::ConfirmUpdate(0),
+            Mode::ConfirmUninstall(0),
+            Mode::ConfirmDelete(0),
+            Mode::ConfirmDisable(0),
+            Mode::RootPassword(0, PendingOperation::Update),
+            Mode::Working(0, PendingOperation::Update),
+            Mode::LogView,
+            Mode::Help,
+        ];
+        for mode in modes {
+            let mut app = test_app(Catalog::default());
+            app.mode = mode.clone();
+            app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+            assert!(app.should_quit, "Ctrl+D did not quit in {mode:?}");
+        }
+    }
+
+    #[test]
+    fn profile_dialog_shows_up_to_five_rows_and_scrolls() {
+        let mut catalog = Catalog::default();
+        catalog.profiles = (0..7)
+            .map(|index| AppProfile {
+                name: format!("Profile {}", index + 1),
+                apps: Vec::new(),
+            })
+            .collect();
+        catalog.active_profile = "Profile 1".to_string();
+        let mut app = test_app(catalog);
+        app.mode = Mode::SelectProfile(0);
+
+        let terminal_area = Rect::new(0, 0, 100, 30);
+        let area = profile_dialog_area(terminal_area, 7);
+        assert_eq!(area.height, 7);
+        let content = rendered_rect_content(&mut app, 100, 30, area);
+        for name in [
+            "Profile 1",
+            "Profile 2",
+            "Profile 3",
+            "Profile 4",
+            "Profile 5",
+        ] {
+            assert!(content.contains(name), "missing {name}: {content}");
+        }
+        assert!(!content.contains("Profile 6"), "{content}");
+        assert!(content.contains("Select profile (1/7)"), "{content}");
+        assert!(content.contains('█'), "{content}");
+
+        for _ in 0..5 {
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        assert!(matches!(app.mode, Mode::SelectProfile(5)));
+        let content = rendered_rect_content(&mut app, 100, 30, area);
+        assert!(content.contains("Profile 2"), "{content}");
+        assert!(content.contains("Profile 6"), "{content}");
+        assert!(!content.contains("Profile 1"), "{content}");
+        assert!(!content.contains("Profile 7"), "{content}");
+        assert!(content.contains("Select profile (6/7)"), "{content}");
+    }
+
+    #[test]
+    fn profile_dialog_height_matches_profile_count_up_to_five() {
+        let terminal = Rect::new(0, 0, 100, 30);
+        for count in 1..=5 {
+            let area = profile_dialog_area(terminal, count);
+            assert_eq!(area.height, count as u16 + 2);
+        }
+        for count in [6, 20] {
+            assert_eq!(profile_dialog_area(terminal, count).height, 7);
+        }
+    }
+
+    #[test]
+    fn profile_dialog_supports_mouse_selection() {
+        let mut catalog = Catalog::default();
+        catalog.profiles = (0..3)
+            .map(|index| AppProfile {
+                name: format!("Profile {}", index + 1),
+                apps: Vec::new(),
+            })
+            .collect();
+        catalog.active_profile = "Profile 1".to_string();
+        let mut app = test_app(catalog);
+        app.mode = Mode::SelectProfile(0);
+        let terminal_area = Rect::new(0, 0, 100, 30);
+        let area = profile_dialog_area(terminal_area, 3);
+        let inner = Block::default().borders(Borders::ALL).inner(area);
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: inner.x + 2,
+                row: inner.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert_eq!(app.catalog.active_profile, "Profile 2");
+        assert!(matches!(
+            app.mode,
+            Mode::Settings(Some(SettingsField::Profile))
+        ));
+    }
+
+    #[test]
+    fn settings_focus_is_visible_and_escape_unfocuses() {
+        let mut app = test_app(Catalog::default());
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+
+        let content = rendered_content(&mut app, 110, 40);
+        assert!(content.contains("> Profile:"), "{content}");
+        assert!(content.contains("j/k or arrow keys navigate"), "{content}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        let content = rendered_content(&mut app, 110, 40);
+        assert!(content.contains("> GitHub token"), "{content}");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::SettingsToken));
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(
+            app.mode,
+            Mode::Settings(Some(SettingsField::Token))
+        ));
+        let content = rendered_content(&mut app, 110, 40);
+        assert!(content.contains("> GitHub token"), "{content}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Settings(None)));
+        let content = rendered_content(&mut app, 110, 40);
+        assert!(!content.contains("> Profile"), "{content}");
+        assert!(!content.contains("> GitHub token"), "{content}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn settings_menu_and_token_field_are_mouse_selectable() {
+        let mut app = test_app(Catalog::default());
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        let terminal_area = Rect::new(0, 0, 120, 40);
+        let (_, chunks) = app.settings_dialog_rects(terminal_area);
+
+        let menu_row = chunks[1].y + 1;
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: chunks[1].x + 2,
+                row: menu_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert!(matches!(app.mode, Mode::SettingsToken));
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: chunks[3].x + 2,
+                row: chunks[3].y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert!(matches!(app.mode, Mode::SettingsToken));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.input, "x");
+    }
+
+    #[test]
     fn settings_masks_and_persists_github_token() {
         let _env_guard = catalog::STORAGE_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let storage = IsolatedStorage::new("settings");
         let directory = storage.directory.clone();
+        let mut mac_app = TrackedApp::new(
+            "mac-only".to_string(),
+            "https://github.com/owner/mac-only".to_string(),
+            None,
+        );
+        let mut alpine_app = TrackedApp::new(
+            "alpine-only".to_string(),
+            "https://github.com/owner/alpine-only".to_string(),
+            None,
+        );
+        mac_app.preferred_installation_method = Some("Homebrew".to_string());
+        alpine_app.preferred_installation_method = Some("apk".to_string());
+        let catalog = Catalog {
+            apps: vec![mac_app.clone()],
+            active_profile: "macOS".to_string(),
+            profiles: vec![
+                AppProfile {
+                    name: "macOS".to_string(),
+                    apps: vec![mac_app],
+                },
+                AppProfile {
+                    name: "Alpine".to_string(),
+                    apps: vec![alpine_app],
+                },
+            ],
+            ..Catalog::default()
+        };
 
         let mut app = TuiApp {
-            catalog: Catalog::default(),
+            catalog,
             selected: 0,
             mode: Mode::Normal,
             resizing_panels: false,
@@ -2919,8 +3708,28 @@ mod tests {
             operation_password: None,
         };
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
-        assert!(matches!(app.mode, Mode::Settings));
-        for character in "secret-token".chars() {
+        assert!(matches!(
+            app.mode,
+            Mode::Settings(Some(SettingsField::Profile))
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::SelectProfile(0)));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::SelectProfile(1)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::SelectProfile(1)));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Settings(_)));
+        assert_eq!(app.catalog.active_profile, "Alpine");
+        assert_eq!(app.catalog.apps[0].name, "alpine-only");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(
+            app.mode,
+            Mode::Settings(Some(SettingsField::Token))
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::SettingsToken));
+        for character in "secret-token-r".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
         }
 
@@ -2934,22 +3743,61 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(content.contains("Settings"));
-        assert!(content.contains("************"));
-        assert!(!content.contains("secret-token"));
+        assert!(content.contains("Settings"), "{content}");
+        assert!(content.contains("**************"));
+        assert!(!content.contains("secret-token-r"));
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Normal));
-        assert_eq!(app.catalog.github_token.as_deref(), Some("secret-token"));
+        assert_eq!(app.catalog.github_token.as_deref(), Some("secret-token-r"));
         let path = directory.join("config.toml");
         let loaded = catalog::load_from(&path).unwrap();
-        assert_eq!(loaded.github_token.as_deref(), Some("secret-token"));
+        assert_eq!(loaded.github_token.as_deref(), Some("secret-token-r"));
+        assert_eq!(loaded.active_profile, "Alpine");
+        assert_eq!(loaded.apps[0].name, "alpine-only");
 
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
         app.input.clear();
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let loaded = catalog::load_from(&path).unwrap();
         assert_eq!(loaded.github_token, None);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::CreateProfile));
+        assert_eq!(app.input, system_profile_name());
+        app.input = "Workstation".to_string();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Settings(_)));
+        assert_eq!(app.catalog.active_profile, "Workstation");
+        assert!(app.catalog.apps.is_empty());
+        let loaded = catalog::load_from(&path).unwrap();
+        assert_eq!(loaded.active_profile, "Workstation");
+        assert_eq!(loaded.profiles.len(), 3);
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::RenameProfile));
+        app.input = "Laptop".to_string();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.catalog.active_profile, "Laptop");
+        let loaded = catalog::load_from(&path).unwrap();
+        assert_eq!(loaded.active_profile, "Laptop");
+        assert!(loaded
+            .profiles
+            .iter()
+            .any(|profile| profile.name == "Laptop"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::ConfirmDeleteProfile(_)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Settings(_)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(app.catalog.profiles.len(), 2);
+        assert_eq!(app.catalog.active_profile, "macOS");
+        let loaded = catalog::load_from(&path).unwrap();
+        assert_eq!(loaded.profiles.len(), 2);
+        assert_eq!(loaded.active_profile, "macOS");
 
         drop(storage);
     }
@@ -3000,6 +3848,50 @@ mod tests {
         assert!(text.contains("package manager latest:"));
         assert!(text.contains("Homebrew: 4.10.0"));
         assert!(text.contains("mise: not found"));
+    }
+
+    #[test]
+    fn overview_shows_detected_installation_path() {
+        let mut app = TrackedApp::new(
+            "fish".to_string(),
+            "https://github.com/fish-shell/fish-shell".to_string(),
+            None,
+        );
+        app.installation_path = Some("/opt/homebrew/bin/fish".to_string());
+
+        assert!(overview_text(&app).contains("installation path: /opt/homebrew/bin/fish"));
+    }
+
+    #[test]
+    fn startup_refreshes_obtineo_installed_version_from_running_build() {
+        let mut own_app = TrackedApp::new(
+            "obtineo".to_string(),
+            "https://github.com/danielb2/obtineo".to_string(),
+            Some("0.1.0".to_string()),
+        );
+        own_app.executable = Some("obtineo".to_string());
+        let mut unrelated = TrackedApp::new(
+            "other".to_string(),
+            "https://github.com/owner/other".to_string(),
+            Some("0.1.0".to_string()),
+        );
+        unrelated.executable = Some("obtineo".to_string());
+        let mut catalog = Catalog {
+            apps: vec![own_app, unrelated],
+            ..Catalog::default()
+        };
+
+        refresh_obtineo_version(&mut catalog);
+
+        assert_eq!(
+            catalog.apps[0].installed_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            catalog.apps[0].detected_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(catalog.apps[1].installed_version.as_deref(), Some("0.1.0"));
     }
 
     #[test]

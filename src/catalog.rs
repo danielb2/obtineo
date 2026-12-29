@@ -1,4 +1,4 @@
-use crate::model::{default_version_flag, Catalog, TrackedApp};
+use crate::model::{default_version_flag, system_profile_name, AppProfile, Catalog, TrackedApp};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -79,6 +79,17 @@ struct ConfigFile {
     left_panel_percent: Option<u16>,
     #[serde(default)]
     apps: Vec<AppConfig>,
+    #[serde(default)]
+    active_profile: Option<String>,
+    #[serde(default)]
+    profiles: Vec<ProfileConfig>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ProfileConfig {
+    name: String,
+    #[serde(default)]
+    apps: Vec<AppConfig>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -151,45 +162,122 @@ struct AppData {
 }
 
 fn config_from_catalog(catalog: &Catalog) -> ConfigFile {
+    let mut profiles = catalog.profiles.clone();
+    if let Some(active) = profiles
+        .iter_mut()
+        .find(|profile| profile.name == catalog.active_profile)
+    {
+        active.apps = catalog.apps.clone();
+    }
     ConfigFile {
         github_token: catalog.github_token.clone(),
         left_panel_percent: catalog.left_panel_percent,
         apps: catalog.apps.iter().map(AppConfig::from_app).collect(),
+        active_profile: Some(catalog.active_profile.clone()),
+        profiles: profiles
+            .iter()
+            .map(|profile| ProfileConfig {
+                name: profile.name.clone(),
+                apps: profile.apps.iter().map(AppConfig::from_app).collect(),
+            })
+            .collect(),
     }
 }
 
 fn app_data_from_catalog(catalog: &Catalog) -> AppData {
-    AppData {
-        apps: catalog.apps.clone(),
+    let mut profiles = catalog.profiles.clone();
+    if let Some(active) = profiles
+        .iter_mut()
+        .find(|profile| profile.name == catalog.active_profile)
+    {
+        active.apps = catalog.apps.clone();
     }
+    let mut apps = Vec::new();
+    for profile in &profiles {
+        apps.extend(profile.apps.iter().cloned());
+    }
+    if profiles.is_empty() {
+        apps.extend(catalog.apps.iter().cloned());
+    }
+    AppData { apps }
 }
 
 fn merge_storage(config: ConfigFile, data: AppData) -> Catalog {
     let ConfigFile {
         github_token,
         left_panel_percent,
-        apps: config_apps,
+        apps: mut legacy_apps,
+        active_profile,
+        mut profiles,
     } = config;
-    let mut apps = Vec::new();
-    for config_app in config_apps {
-        let mut app = data
-            .apps
-            .iter()
-            .find(|app| app.id == config_app.id)
-            .cloned()
-            .unwrap_or_else(|| config_app.blank_app());
-        config_app.apply_to(&mut app);
-        apps.push(app);
+    if profiles.is_empty() {
+        profiles.push(ProfileConfig {
+            name: system_profile_name(),
+            apps: std::mem::take(&mut legacy_apps),
+        });
+    } else if profiles.len() == 1 && profiles[0].name == "Default" {
+        profiles[0].name = system_profile_name();
     }
+    let profiles: Vec<AppProfile> = profiles
+        .into_iter()
+        .map(|profile| AppProfile {
+            name: profile.name,
+            apps: profile
+                .apps
+                .iter()
+                .map(|config_app| {
+                    let mut app = data
+                        .apps
+                        .iter()
+                        .find(|app| app.id == config_app.id)
+                        .cloned()
+                        .unwrap_or_else(|| config_app.blank_app());
+                    config_app.apply_to(&mut app);
+                    app
+                })
+                .collect(),
+        })
+        .collect();
+    let active_profile = active_profile
+        .filter(|name| profiles.iter().any(|profile| &profile.name == name))
+        .unwrap_or_else(|| profiles[0].name.clone());
+    let apps = profiles
+        .iter()
+        .find(|profile| profile.name == active_profile)
+        .map(|profile| profile.apps.clone())
+        .unwrap_or_default();
+    let mut merged_apps: Vec<TrackedApp> = profiles
+        .iter()
+        .flat_map(|profile| profile.apps.iter().cloned())
+        .collect();
     for app in data.apps {
-        if !apps.iter().any(|existing| existing.id == app.id) {
-            apps.push(app);
+        if !merged_apps.iter().any(|existing| existing.id == app.id) {
+            merged_apps.push(app);
         }
     }
+    let profiles = profiles
+        .into_iter()
+        .map(|mut profile| {
+            profile.apps = profile
+                .apps
+                .into_iter()
+                .map(|app| {
+                    merged_apps
+                        .iter()
+                        .find(|stored| stored.id == app.id)
+                        .cloned()
+                        .unwrap_or(app)
+                })
+                .collect();
+            profile
+        })
+        .collect();
     Catalog {
         github_token,
         left_panel_percent,
         apps,
+        active_profile,
+        profiles,
     }
 }
 
@@ -396,6 +484,11 @@ fn load_from_paths(
     obtineo.version_flag = "--version".to_string();
     obtineo.preferred_installation_method = Some("GitHub release asset".to_string());
     fresh.apps.push(obtineo);
+    fresh.active_profile = system_profile_name();
+    fresh.profiles.push(AppProfile {
+        name: fresh.active_profile.clone(),
+        apps: fresh.apps.clone(),
+    });
     save_app_data(data_path, &app_data_from_catalog(&fresh))?;
     save_config(settings_path, &config_from_catalog(&fresh))?;
     Ok(fresh)
@@ -533,6 +626,8 @@ mod tests {
             first.apps[0].installed_version.as_deref(),
             Some(env!("CARGO_PKG_VERSION"))
         );
+        assert_eq!(first.active_profile, system_profile_name());
+        assert_eq!(first.profiles[0].name, system_profile_name());
         assert!(config_path.exists());
         assert!(metadata_path.exists());
 
@@ -642,6 +737,71 @@ mod tests {
         assert_eq!(
             loaded.apps[0].release_notes.as_deref(),
             Some("Release notes")
+        );
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn profiles_round_trip_with_independent_app_settings() {
+        let directory = scratch_dir("profiles-round-trip");
+        let config_path = directory.join("config.toml");
+        let metadata_path = directory.join("metadata.toml");
+        let legacy_path = directory.join("catalog.json");
+        let mut mac_app = TrackedApp::new(
+            "editor".to_string(),
+            "https://github.com/owner/editor".to_string(),
+            None,
+        );
+        mac_app.preferred_installation_method = Some("Homebrew".to_string());
+        mac_app.installation_path = Some("/Applications/Editor.app".to_string());
+        let mut alpine_app = TrackedApp::new(
+            "editor".to_string(),
+            "https://github.com/owner/editor".to_string(),
+            None,
+        );
+        alpine_app.preferred_installation_method = Some("apk".to_string());
+        let catalog = Catalog {
+            active_profile: "Alpine".to_string(),
+            apps: vec![alpine_app.clone()],
+            profiles: vec![
+                AppProfile {
+                    name: "macOS".to_string(),
+                    apps: vec![mac_app],
+                },
+                AppProfile {
+                    name: "Alpine".to_string(),
+                    apps: vec![alpine_app],
+                },
+            ],
+            ..Catalog::default()
+        };
+
+        save_config(&config_path, &config_from_catalog(&catalog)).unwrap();
+        save_app_data(&metadata_path, &app_data_from_catalog(&catalog)).unwrap();
+        let loaded = load_from_paths(&config_path, &metadata_path, &legacy_path).unwrap();
+
+        assert_eq!(loaded.active_profile, "Alpine");
+        assert_eq!(loaded.apps.len(), 1);
+        assert_eq!(
+            loaded.apps[0].preferred_installation_method.as_deref(),
+            Some("apk")
+        );
+        assert_eq!(loaded.profiles.len(), 2);
+        assert_eq!(
+            loaded.profiles[0].apps[0]
+                .preferred_installation_method
+                .as_deref(),
+            Some("Homebrew")
+        );
+        assert_eq!(
+            loaded.profiles[0].apps[0].installation_path.as_deref(),
+            Some("/Applications/Editor.app")
+        );
+        assert_eq!(
+            loaded.profiles[1].apps[0]
+                .preferred_installation_method
+                .as_deref(),
+            Some("apk")
         );
         fs::remove_dir_all(directory).ok();
     }
