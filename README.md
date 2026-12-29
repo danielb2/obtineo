@@ -52,7 +52,7 @@ Press `?` at any time for the shortcut list. The top bar also shows `| ? for hel
 - `x` in Settings: delete the active profile after confirmation (one profile must remain)
 - `j` / `k` or arrow keys in Settings: move focus between Profile and GitHub token
 - `Enter` in Settings: open the focused item; Profile opens the profile selector and GitHub token opens its editor
-- `Esc` in Settings: remove focus; press it again with nothing focused to close Settings
+- `Esc` in Settings: close Settings immediately, including from the GitHub token editor
 - `j` / `k` or arrow keys: move between applications
 - `J` / `K`: scroll the details/right pane
 - `Tab`: switch between Overview, Release notes, and Logs in the details pane
@@ -118,11 +118,11 @@ assets are scored using the current OS and CPU architecture.
 The dashboard header shows the active profile. Press `s` to open Settings. The
 Settings list starts with Profile focused; use `j` / `k` or arrow keys to move
 the highlight and Enter to select an item. Profile opens the profile dropdown,
-where Up/Down or `j` / `k` change the selection and Enter activates it. Press
+where Up/Down, `j` / `k`, or the mouse wheel change the selection and Enter activates it. Press
 `n` while Profile is focused to create an empty profile, `r` to rename it, or `x`
 to delete it after confirmation (at least one profile must remain). Select the
-GitHub token item to edit it; Escape leaves the editor with its item focused,
-Escape again removes that focus, and a third Escape closes Settings. The default profile name and new
+GitHub token item to edit it; Escape closes Settings immediately from the editor
+or the menu. The default profile name and new
 profile-name suggestion come from `uname -s` (with a platform-name fallback);
 the suggested name is made unique when needed. Add, edit, disable, and delete
 apps as usual to change the selected profile's app list. Profiles keep their app

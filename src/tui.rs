@@ -324,7 +324,21 @@ impl TuiApp {
         let column = mouse.column;
         let row = mouse.row;
         if let Mode::SelectProfile(selected) = self.mode {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.mode = Mode::SelectProfile(selected.saturating_sub(1));
+                    return;
+                }
+                MouseEventKind::ScrollDown => {
+                    let next = (selected + 1).min(self.catalog.profiles.len().saturating_sub(1));
+                    self.mode = Mode::SelectProfile(next);
+                    return;
+                }
+                MouseEventKind::Up(_) => return,
+                MouseEventKind::Down(MouseButton::Left) => {}
+                _ => return,
+            }
+            {
                 let area = profile_dialog_area(terminal_area, self.catalog.profiles.len());
                 let inner = Block::default().borders(Borders::ALL).inner(area);
                 if rect_contains(inner, column, row) {
@@ -509,17 +523,15 @@ impl TuiApp {
         }
     }
 
+    fn close_settings(&mut self) {
+        self.mode = Mode::Normal;
+        self.input.clear();
+        self.status = None;
+    }
+
     fn handle_settings_key(&mut self, key: KeyEvent, focus: Option<SettingsField>) {
         match key.code {
-            KeyCode::Esc => {
-                if focus.is_some() {
-                    self.mode = Mode::Settings(None);
-                } else {
-                    self.mode = Mode::Normal;
-                    self.input.clear();
-                    self.status = None;
-                }
-            }
+            KeyCode::Esc => self.close_settings(),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.focus_settings_item(SettingsField::Profile);
             }
@@ -606,7 +618,8 @@ impl TuiApp {
 
     fn handle_settings_token_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc | KeyCode::Tab => {
+            KeyCode::Esc => self.close_settings(),
+            KeyCode::Tab => {
                 self.focus_settings_item(SettingsField::Token);
             }
             KeyCode::Enter => self.finish_settings(),
@@ -1963,7 +1976,7 @@ impl TuiApp {
             let profile_count = self.catalog.profiles.len();
             let area = profile_dialog_area(frame.area(), profile_count);
             let title = format!(
-                "Select profile ({}/{}) — j/k move, Enter select, Esc cancel",
+                "Select profile ({}/{}) — j/k or wheel move, Enter select, Esc cancel",
                 selected + 1,
                 profile_count
             );
@@ -2224,11 +2237,11 @@ impl TuiApp {
             self.catalog.active_profile
         );
         let controls = if editing_token {
-            "Enter save  Tab/Esc return to menu; click a menu item to select"
+            "Enter save  Tab return to menu  Esc close Settings"
         } else if focus.is_some() {
-            "Enter select  j/k navigate  Esc unfocus; click to select"
+            "Enter select  j/k navigate  Esc close Settings"
         } else {
-            "j/k focus  Enter select  Esc close; click to select"
+            "j/k focus  Enter select  Esc close Settings"
         };
         let standard_area = content_dialog_area(
             terminal_area,
@@ -2280,7 +2293,7 @@ impl TuiApp {
         let controls = if editing_token {
             "Enter save  Tab/Esc return to menu; click a menu item to select"
         } else if focus.is_some() {
-            "Enter select  j/k navigate  Esc unfocus; click to select"
+            "Enter select  j/k navigate  Esc close Settings"
         } else {
             "j/k focus  Enter select  Esc close; click to select"
         };
@@ -3737,7 +3750,67 @@ mod tests {
     }
 
     #[test]
-    fn settings_focus_is_visible_and_escape_unfocuses() {
+    fn profile_dialog_mouse_wheel_selects_profiles_and_stops_at_boundaries() {
+        let mut catalog = Catalog::default();
+        catalog.profiles = (0..7)
+            .map(|index| AppProfile {
+                name: format!("Profile {}", index + 1),
+                apps: Vec::new(),
+            })
+            .collect();
+        catalog.active_profile = "Profile 1".to_string();
+        let mut app = test_app(catalog);
+        app.mode = Mode::SelectProfile(0);
+        let terminal_area = Rect::new(0, 0, 100, 30);
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 50,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert!(matches!(app.mode, Mode::SelectProfile(0)));
+
+        for expected in 1..=6 {
+            app.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 50,
+                    row: 15,
+                    modifiers: KeyModifiers::NONE,
+                },
+                terminal_area,
+            );
+            assert!(matches!(app.mode, Mode::SelectProfile(index) if index == expected));
+        }
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 50,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert!(matches!(app.mode, Mode::SelectProfile(6)));
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 50,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            },
+            terminal_area,
+        );
+        assert!(matches!(app.mode, Mode::SelectProfile(5)));
+    }
+
+    #[test]
+    fn settings_focus_is_visible_and_escape_closes() {
         let mut app = test_app(Catalog::default());
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
 
@@ -3752,19 +3825,10 @@ mod tests {
         assert!(matches!(app.mode, Mode::SettingsToken));
 
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(matches!(
-            app.mode,
-            Mode::Settings(Some(SettingsField::Token))
-        ));
-        let content = rendered_content(&mut app, 110, 40);
-        assert!(content.contains("> GitHub token"), "{content}");
+        assert!(matches!(app.mode, Mode::Normal));
 
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(matches!(app.mode, Mode::Settings(None)));
-        let content = rendered_content(&mut app, 110, 40);
-        assert!(!content.contains("> Profile"), "{content}");
-        assert!(!content.contains("> GitHub token"), "{content}");
-
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Settings(_)));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Normal));
     }
