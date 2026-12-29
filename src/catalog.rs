@@ -108,7 +108,7 @@ struct AppConfig {
     disabled: bool,
     #[serde(default)]
     preferred_installation_method: Option<String>,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     package_name: Option<String>,
 }
 
@@ -123,7 +123,7 @@ impl AppConfig {
             installed_version: None,
             disabled: false,
             preferred_installation_method: app.preferred_installation_method.clone(),
-            package_name: None,
+            package_name: app.package_name.clone(),
         }
     }
 
@@ -241,7 +241,7 @@ fn merge_storage(config: ConfigFile, data: AppData) -> Catalog {
                         app.preferred_installation_method =
                             metadata_app.preferred_installation_method;
                     }
-                    if metadata_app.package_name.is_some() {
+                    if app.package_name.is_none() {
                         app.package_name = metadata_app.package_name;
                     }
                     app.disabled = metadata_app.disabled;
@@ -894,12 +894,11 @@ installedVersion = "4.8.0"
         assert!(!config_text.contains("active_profile"));
         assert!(config_text.contains("[[profiles]]"));
         assert!(config_text.contains("preferredInstallationMethod"));
-        assert!(!config_text.contains("packageName"));
+        assert!(config_text.contains("packageName"));
         assert!(!config_text.contains("installedVersion"));
         let metadata_text = fs::read_to_string(&metadata_path).unwrap();
         assert!(metadata_text.contains("active_profile"));
         assert!(!metadata_text.contains("[[profiles]]"));
-        assert!(metadata_text.contains("packageName"));
         assert!(metadata_text.contains("installedVersion"));
         fs::remove_dir_all(directory).ok();
     }

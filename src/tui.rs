@@ -2225,45 +2225,42 @@ impl TuiApp {
         }
     }
 
-    fn settings_dialog_rects(&self, terminal_area: Rect) -> (Rect, [Rect; 5]) {
-        let editing_token = matches!(self.mode, Mode::SettingsToken);
-        let focus = match self.mode {
-            Mode::Settings(focus) => focus,
-            Mode::SettingsToken => Some(SettingsField::Token),
-            _ => None,
-        };
-        let instructions = format!(
-            "Active profile: [{}]\n\nj/k or arrow keys navigate; Enter selects. Profile actions: n new, r rename, x delete. GitHub token: Enter to edit; empty input clears it.",
+    fn settings_instructions(&self) -> String {
+        format!(
+            "Profile: {}\n\n  n  create\n  r  rename\n  x  delete",
             self.catalog.active_profile
-        );
-        let controls = if editing_token {
-            "Enter save  Tab return to menu  Esc close Settings"
+        )
+    }
+
+    fn settings_controls(&self, editing_token: bool, focus: Option<SettingsField>) -> &'static str {
+        if editing_token {
+            "Enter save  Tab menu  Esc close"
         } else if focus.is_some() {
-            "Enter select  j/k navigate  Esc close Settings"
+            "j/k or arrows move  Enter select  Esc close"
         } else {
-            "j/k focus  Enter select  Esc close Settings"
-        };
-        let standard_area = content_dialog_area(
-            terminal_area,
-            "Settings",
-            &instructions,
-            Some(self.input.as_str()),
-            controls,
-        );
-        let area = centered_size(
-            terminal_area,
-            standard_area.width,
-            standard_area
-                .height
-                .saturating_add(3)
-                .min(terminal_area.height),
-        );
+            "j/k focus  Enter select  Esc close"
+        }
+    }
+
+    fn settings_dialog_rects(&self, terminal_area: Rect) -> (Rect, [Rect; 5]) {
+        let instructions = self.settings_instructions();
+        let width = terminal_area.width.clamp(1, 70);
+        let inner_width = width.saturating_sub(2).max(1) as usize;
+        let instruction_rows = wrapped_lines(&instructions, inner_width) as u16;
+        let status_rows = wrapped_lines(&self.token_status_text(), inner_width) as u16;
+        let height = (instruction_rows + 2 + 2 + status_rows + 1 + 3 + 1 + 2)
+            .min(terminal_area.height)
+            .max(1);
+        let area = centered_size(terminal_area, width, height);
         let inner = Block::default().borders(Borders::ALL).inner(area);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(1),
+                Constraint::Length(instruction_rows),
+                Constraint::Length(1),
                 Constraint::Length(2),
+                Constraint::Length(1),
+                Constraint::Length(status_rows),
                 Constraint::Length(1),
                 Constraint::Length(3),
                 Constraint::Length(1),
@@ -2271,8 +2268,17 @@ impl TuiApp {
             .split(inner);
         (
             area,
-            [chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]],
+            [chunks[0], chunks[2], chunks[4], chunks[6], chunks[7]],
         )
+    }
+
+    fn token_status_text(&self) -> String {
+        match &self.token_status {
+            TokenStatus::Checking => "… Checking token".to_string(),
+            TokenStatus::Valid(login) => format!("✓ Valid token ({login})"),
+            TokenStatus::Invalid(error) => format!("✗ Invalid token: {error}"),
+            TokenStatus::Unavailable(message) => format!("○ {message}"),
+        }
     }
 
     fn draw_settings_dialog(&mut self, frame: &mut Frame) {
@@ -2286,19 +2292,8 @@ impl TuiApp {
         let block = Block::default().borders(Borders::ALL).title("Settings");
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
-        let instructions = format!(
-            "Active profile: [{}]\n\nj/k or arrow keys navigate; Enter selects. Profile actions: n new, r rename, x delete. GitHub token: Enter to edit; empty input clears it.",
-            self.catalog.active_profile
-        );
-        let controls = if editing_token {
-            "Enter save  Tab/Esc return to menu; click a menu item to select"
-        } else if focus.is_some() {
-            "Enter select  j/k navigate  Esc close Settings"
-        } else {
-            "j/k focus  Enter select  Esc close; click to select"
-        };
         frame.render_widget(
-            Paragraph::new(instructions).wrap(Wrap { trim: false }),
+            Paragraph::new(self.settings_instructions()).wrap(Wrap { trim: true }),
             chunks[0],
         );
 
@@ -2324,17 +2319,6 @@ impl TuiApp {
         }
         frame.render_stateful_widget(list, list_area, &mut state);
 
-        let (status_text, status_color) = match &self.token_status {
-            TokenStatus::Checking => ("… Checking token".to_string(), Color::Yellow),
-            TokenStatus::Valid(login) => (format!("✓ Valid token ({login})"), Color::Green),
-            TokenStatus::Invalid(error) => (format!("✗ Invalid token: {error}"), Color::Red),
-            TokenStatus::Unavailable(message) => (format!("○ {message}"), Color::DarkGray),
-        };
-        frame.render_widget(
-            Paragraph::new(status_text).style(Style::default().fg(status_color)),
-            chunks[2],
-        );
-
         let masked = "*".repeat(self.input.chars().count());
         let token_title = if editing_token {
             "GitHub token (editing)"
@@ -2349,7 +2333,23 @@ impl TuiApp {
                 Color::Gray
             }));
         frame.render_widget(input, chunks[3]);
-        frame.render_widget(Paragraph::new(controls), chunks[4]);
+
+        let status_color = match self.token_status {
+            TokenStatus::Checking => Color::Yellow,
+            TokenStatus::Valid(_) => Color::Green,
+            TokenStatus::Invalid(_) => Color::Red,
+            TokenStatus::Unavailable(_) => Color::DarkGray,
+        };
+        frame.render_widget(
+            Paragraph::new(self.token_status_text())
+                .wrap(Wrap { trim: true })
+                .style(Style::default().fg(status_color)),
+            chunks[2],
+        );
+        frame.render_widget(
+            Paragraph::new(self.settings_controls(editing_token, focus)),
+            chunks[4],
+        );
     }
 
     fn draw_root_password_dialog(
@@ -3815,13 +3815,28 @@ mod tests {
     }
 
     #[test]
+    fn settings_dialog_is_compact_and_wraps_on_small_terminals() {
+        let mut app = test_app(Catalog::default());
+        app.mode = Mode::Settings(Some(SettingsField::Profile));
+        for width in [50, 70, 120, 200] {
+            let terminal_area = Rect::new(0, 0, width, 40);
+            let (area, _) = app.settings_dialog_rects(terminal_area);
+            assert!(area.width <= 70, "width {width} produced {area:?}");
+            assert!(area.width <= terminal_area.width);
+        }
+        let content = rendered_content(&mut app, 50, 40);
+        assert!(content.contains("Settings"), "{content}");
+        assert!(content.contains("GitHub token"), "{content}");
+    }
+
+    #[test]
     fn settings_focus_is_visible_and_escape_closes() {
         let mut app = test_app(Catalog::default());
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
 
         let content = rendered_content(&mut app, 110, 40);
         assert!(content.contains("> Profile:"), "{content}");
-        assert!(content.contains("j/k or arrow keys navigate"), "{content}");
+        assert!(content.contains("j/k or arrows move"), "{content}");
 
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         let content = rendered_content(&mut app, 110, 40);
