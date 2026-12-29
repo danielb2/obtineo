@@ -2,6 +2,16 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.7.0 - 2026-12-29
+
+### Features
+- Automatically refreshed the installed version and app status after a successful install, including apps without a CLI executable.
+- Restarted Obtineo after a successful self-update so the new version loads immediately.
+
+### Fixes
+- Avoided unnecessary administrator prompts for app bundles; uninstall now retries with sudo only after a permission-denied result and explains why it needs authorization.
+- Detected DMG mount points from normal `hdiutil` device output, including volume names with spaces.
+
 ## 0.6.0 - 2026-12-28
 
 ### Features
