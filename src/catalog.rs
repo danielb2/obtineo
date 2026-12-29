@@ -81,6 +81,8 @@ struct ConfigFile {
     left_panel_percent: Option<u16>,
     #[serde(default)]
     apps: Vec<AppConfig>,
+    #[serde(default)]
+    profiles: Vec<ProfileConfig>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -104,7 +106,7 @@ struct AppConfig {
     installed_version: Option<String>,
     #[serde(default, skip_serializing)]
     disabled: bool,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     preferred_installation_method: Option<String>,
     #[serde(default, skip_serializing)]
     package_name: Option<String>,
@@ -120,7 +122,7 @@ impl AppConfig {
             version_flag: app.version_flag.clone(),
             installed_version: None,
             disabled: false,
-            preferred_installation_method: None,
+            preferred_installation_method: app.preferred_installation_method.clone(),
             package_name: None,
         }
     }
@@ -151,16 +153,28 @@ struct AppData {
     #[serde(default)]
     active_profile: Option<String>,
     #[serde(default)]
-    profiles: Vec<ProfileConfig>,
-    #[serde(default)]
     apps: Vec<TrackedApp>,
 }
 
 fn config_from_catalog(catalog: &Catalog) -> ConfigFile {
+    let mut profiles = catalog.profiles.clone();
+    if let Some(active) = profiles
+        .iter_mut()
+        .find(|profile| profile.name == catalog.active_profile)
+    {
+        active.apps = catalog.apps.clone();
+    }
     ConfigFile {
         github_token: catalog.github_token.clone(),
         left_panel_percent: catalog.left_panel_percent,
         apps: catalog.apps.iter().map(AppConfig::from_app).collect(),
+        profiles: profiles
+            .into_iter()
+            .map(|profile| ProfileConfig {
+                name: profile.name,
+                apps: profile.apps.iter().map(AppConfig::from_app).collect(),
+            })
+            .collect(),
     }
 }
 
@@ -181,13 +195,6 @@ fn app_data_from_catalog(catalog: &Catalog) -> AppData {
     }
     AppData {
         active_profile: Some(catalog.active_profile.clone()),
-        profiles: profiles
-            .into_iter()
-            .map(|profile| ProfileConfig {
-                name: profile.name,
-                apps: profile.apps.iter().map(AppConfig::from_app).collect(),
-            })
-            .collect(),
         apps,
     }
 }
@@ -197,12 +204,13 @@ fn merge_storage(config: ConfigFile, data: AppData) -> Catalog {
         github_token,
         left_panel_percent,
         apps: shared_apps,
+        profiles: config_profiles,
     } = config;
     let AppData {
         active_profile,
-        mut profiles,
         apps: metadata_apps,
     } = data;
+    let mut profiles = config_profiles;
     if profiles.is_empty() {
         profiles.push(ProfileConfig {
             name: system_profile_name(),
@@ -229,7 +237,7 @@ fn merge_storage(config: ConfigFile, data: AppData) -> Catalog {
                     if metadata_app.installed_version.is_some() {
                         app.installed_version = metadata_app.installed_version;
                     }
-                    if metadata_app.preferred_installation_method.is_some() {
+                    if app.preferred_installation_method.is_none() {
                         app.preferred_installation_method =
                             metadata_app.preferred_installation_method;
                     }
@@ -463,7 +471,12 @@ pub fn load_from_paths(
 
     if settings_path.exists() {
         let config = read_projection::<ConfigFile>(settings_path)?;
-        let data = read_projection::<AppData>(settings_path)?;
+        let mut data = read_projection::<AppData>(settings_path)?;
+        for app in load_from(settings_path)?.apps {
+            if !data.apps.iter().any(|existing| existing.id == app.id) {
+                data.apps.push(app);
+            }
+        }
         let merged = merge_storage(config, data);
         save_app_data(data_path, &app_data_from_catalog(&merged))?;
         save_config(settings_path, &config_from_catalog(&merged))?;
@@ -715,14 +728,14 @@ mod tests {
         assert!(!config_text.contains("installationMethod"));
         assert!(!config_text.contains("installedVersion"));
         assert!(!config_text.contains("active_profile"));
-        assert!(!config_text.contains("[[profiles]]"));
+        assert!(config_text.contains("[[profiles]]"));
         let metadata_text = fs::read_to_string(&metadata_path).unwrap();
         assert!(metadata_text.contains("[[apps]]"));
         assert!(metadata_text.contains("releaseNotes"));
         assert!(metadata_text.contains("latestVersion"));
         assert!(metadata_text.contains("installedVersion"));
         assert!(metadata_text.contains("active_profile"));
-        assert!(metadata_text.contains("[[profiles]]"));
+        assert!(!metadata_text.contains("[[profiles]]"));
         assert!(!metadata_text.contains("github_token"));
 
         let config = read_projection::<ConfigFile>(&config_path).unwrap();
@@ -879,14 +892,13 @@ installedVersion = "4.8.0"
         assert_eq!(loaded.apps[0].installed_version.as_deref(), Some("4.8.0"));
         let config_text = fs::read_to_string(&config_path).unwrap();
         assert!(!config_text.contains("active_profile"));
-        assert!(!config_text.contains("[[profiles]]"));
-        assert!(!config_text.contains("preferredInstallationMethod"));
+        assert!(config_text.contains("[[profiles]]"));
+        assert!(config_text.contains("preferredInstallationMethod"));
         assert!(!config_text.contains("packageName"));
         assert!(!config_text.contains("installedVersion"));
         let metadata_text = fs::read_to_string(&metadata_path).unwrap();
         assert!(metadata_text.contains("active_profile"));
-        assert!(metadata_text.contains("[[profiles]]"));
-        assert!(metadata_text.contains("preferredInstallationMethod"));
+        assert!(!metadata_text.contains("[[profiles]]"));
         assert!(metadata_text.contains("packageName"));
         assert!(metadata_text.contains("installedVersion"));
         fs::remove_dir_all(directory).ok();
