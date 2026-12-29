@@ -2,6 +2,18 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.9.0 - 2026-12-29
+
+### Features
+- Added GitHub token validation with green/red status in Settings, changed-token-only checks, and Settings that stays open after saving.
+- Added mouse-wheel profile selection, one-press Escape closing, and a more readable Settings layout with separated profile, token, and status sections.
+- Moved the bottom activity pane from Dash to Console and kept GitHub errors there instead of repeating them in every app's Overview.
+- New profiles now start with Obtineo tracked automatically.
+
+### Fixes
+- Separated portable configuration from machine-local state: profiles and package overrides remain in `config.toml`, while the active profile and runtime app state remain in `metadata.toml`.
+- Migrated `installedVersion` out of `config.toml` while preserving existing overrides and legacy values.
+
 ## 0.8.0 - 2026-12-29
 
 ### Features
