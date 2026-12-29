@@ -55,18 +55,32 @@ pub fn run() -> Result<(), String> {
     let _ = terminal.show_cursor();
     result.and_then(|()| {
         if app.restart_after_update {
-            restart_updated_process()?;
+            restart_updated_process(app.restart_executable.clone())?;
         }
         Ok(())
     })
 }
 
-fn restart_updated_process() -> Result<(), String> {
+fn restart_executable_path(
+    updated: Option<std::path::PathBuf>,
+    current: Option<std::path::PathBuf>,
+    original: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    updated
+        .or(current)
+        .or_else(|| original.map(std::path::PathBuf::from))
+}
+
+fn restart_updated_process(updated_executable: Option<std::path::PathBuf>) -> Result<(), String> {
     let mut arguments = std::env::args_os();
-    let executable = arguments
-        .next()
-        .ok_or_else(|| "Could not determine Obtineo's executable path.".to_string())?;
+    let original_executable = arguments.next();
     let arguments: Vec<_> = arguments.collect();
+    let executable = restart_executable_path(
+        updated_executable,
+        std::env::current_exe().ok(),
+        original_executable,
+    )
+    .ok_or_else(|| "Could not determine Obtineo's executable path.".to_string())?;
 
     #[cfg(unix)]
     {
@@ -152,7 +166,7 @@ enum PendingOperation {
 
 enum OperationMessage {
     Progress(actions::Progress),
-    Finished(Result<String, String>),
+    Finished(Result<actions::UpdateOutcome, String>),
     NeedsPrivilege { path: String, reason: String },
 }
 
@@ -221,6 +235,7 @@ struct TuiApp {
     status: Option<String>,
     should_quit: bool,
     restart_after_update: bool,
+    restart_executable: Option<std::path::PathBuf>,
     operation_receiver: Option<mpsc::Receiver<OperationMessage>>,
     operation_cancel: Arc<AtomicBool>,
     operation_progress: Option<actions::Progress>,
@@ -253,6 +268,7 @@ impl TuiApp {
             status: None,
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -1592,7 +1608,10 @@ impl TuiApp {
                         password,
                         on_progress,
                     ) {
-                        Ok(message) => Ok(message),
+                        Ok(message) => Ok(actions::UpdateOutcome {
+                            message,
+                            executable: None,
+                        }),
                         Err(actions::UninstallError::PermissionDenied { path, reason }) => {
                             let _ = sender.send(OperationMessage::NeedsPrivilege {
                                 path: path.display().to_string(),
@@ -1635,7 +1654,7 @@ impl TuiApp {
                     return;
                 }
                 Ok(OperationMessage::Finished(result)) => {
-                    self.finish_operation(index, operation, result);
+                    self.finish_operation_with_outcome(index, operation, result);
                     return;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -1665,11 +1684,28 @@ impl TuiApp {
         });
     }
 
+    #[cfg(test)]
     fn finish_operation(
         &mut self,
         index: usize,
         operation: PendingOperation,
         result: Result<String, String>,
+    ) {
+        self.finish_operation_with_outcome(
+            index,
+            operation,
+            result.map(|message| actions::UpdateOutcome {
+                message,
+                executable: None,
+            }),
+        );
+    }
+
+    fn finish_operation_with_outcome(
+        &mut self,
+        index: usize,
+        operation: PendingOperation,
+        result: Result<actions::UpdateOutcome, String>,
     ) {
         let Some(mut app) = self.catalog.apps.get(index).cloned() else {
             self.mode = Mode::Normal;
@@ -1678,15 +1714,28 @@ impl TuiApp {
         let name = app.name.clone();
         self.mode = Mode::Normal;
         match result {
-            Ok(message) => match operation {
+            Ok(actions::UpdateOutcome {
+                message,
+                executable: updated_executable,
+            }) => match operation {
                 PendingOperation::Update => {
-                    if let Ok(version) = actions::detect_installed_version(&mut app) {
-                        if let Some(target) = self.catalog.apps.get_mut(index) {
+                    if let Some(path) = &updated_executable {
+                        app.executable = Some(path.to_string_lossy().to_string());
+                        app.preferred_installation_method =
+                            Some("GitHub release asset".to_string());
+                    }
+                    let detected = actions::detect_installed_version(&mut app);
+                    if let Some(target) = self.catalog.apps.get_mut(index) {
+                        target.installed_version = None;
+                        if let Ok(version) = detected {
                             target.detected_version = version;
                             target.package_latest_version = app.package_latest_version.clone();
                             target.installation_method = app.installation_method.clone();
                             target.installation_path = app.installation_path.clone();
                             target.package_manager_versions = app.package_manager_versions.clone();
+                        }
+                        if let Some(path) = &updated_executable {
+                            target.installation_path = Some(path.to_string_lossy().to_string());
                         }
                     }
                     let save_result = self.save_catalog();
@@ -1696,6 +1745,7 @@ impl TuiApp {
                     });
                     if actions::is_self_update(&app) {
                         self.restart_after_update = true;
+                        self.restart_executable = updated_executable;
                         self.should_quit = true;
                     } else {
                         self.start_check(vec![index]);
@@ -3311,6 +3361,7 @@ mod tests {
             status: None,
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -3368,6 +3419,7 @@ mod tests {
             status: None,
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -3455,6 +3507,7 @@ mod tests {
             status: None,
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -3939,6 +3992,7 @@ mod tests {
             status: None,
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -4184,6 +4238,18 @@ mod tests {
     }
 
     #[test]
+    fn alpine_restart_prefers_the_updated_musl_binary_path() {
+        let updated = std::path::PathBuf::from("/home/user/.local/bin/obtineo");
+        let current = std::path::PathBuf::from("/usr/bin/obtineo");
+        let original = Some(std::ffi::OsString::from("obtineo"));
+
+        assert_eq!(
+            restart_executable_path(Some(updated.clone()), Some(current), original),
+            Some(updated)
+        );
+    }
+
+    #[test]
     fn markdown_release_notes_are_rendered() {
         let lines = markdown_lines("# Hello\n\n**bold** and `code`", 80);
         let text = lines
@@ -4290,6 +4356,7 @@ mod tests {
             status: None,
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -4573,6 +4640,7 @@ mod tests {
             status: None,
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -4627,6 +4695,94 @@ mod tests {
 
         assert!(app.check_receiver.is_some());
         assert_eq!(app.status.as_deref(), Some("Checking for updates..."));
+    }
+
+    #[test]
+    fn successful_update_deletes_manual_version_override() {
+        let _env_guard = catalog::STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let storage = IsolatedStorage::new("clear-manual-version-after-update");
+        let directory = storage.directory.clone();
+        let mut tracked = TrackedApp::new(
+            "Fovelle".to_string(),
+            "not-a-github-url".to_string(),
+            Some("1.0.0".to_string()),
+        );
+        tracked.preferred_installation_method = Some("GitHub release asset".to_string());
+        let mut catalog = Catalog::default();
+        catalog.apps.push(tracked);
+        let mut app = test_app(catalog);
+
+        app.finish_operation(
+            0,
+            PendingOperation::Update,
+            Err("update failed".to_string()),
+        );
+        assert_eq!(
+            app.catalog.apps[0].installed_version.as_deref(),
+            Some("1.0.0")
+        );
+
+        app.finish_operation(
+            0,
+            PendingOperation::Update,
+            Ok("Installed Fovelle.".to_string()),
+        );
+
+        assert_eq!(app.catalog.apps[0].installed_version, None);
+        let loaded = catalog::load_from_paths(
+            &directory.join("config.toml"),
+            &directory.join("metadata.toml"),
+            &directory.join("catalog.json"),
+        )
+        .unwrap();
+        assert_eq!(loaded.apps[0].installed_version, None);
+        let metadata = std::fs::read_to_string(directory.join("metadata.toml")).unwrap();
+        assert!(!metadata.contains("installedVersion"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_asset_update_uses_replacement_binary_version() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = catalog::STORAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let storage = IsolatedStorage::new("replacement-binary-version");
+        let replacement = storage.directory.join("obtineo");
+        std::fs::write(&replacement, "#!/bin/sh\necho 'obtineo 2.0.0'\n").unwrap();
+        let mut permissions = std::fs::metadata(&replacement).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&replacement, permissions).unwrap();
+
+        let mut tracked = TrackedApp::new(
+            "obtineo".to_string(),
+            OBTINEO_REPOSITORY_URL.to_string(),
+            Some("1.0.0".to_string()),
+        );
+        tracked.executable = Some("obtineo".to_string());
+        tracked.preferred_installation_method = Some("GitHub release asset".to_string());
+        let mut catalog = Catalog::default();
+        catalog.apps.push(tracked);
+        let mut app = test_app(catalog);
+        app.check_receiver = Some(mpsc::channel().1);
+
+        app.finish_operation_with_outcome(
+            0,
+            PendingOperation::Update,
+            Ok(actions::UpdateOutcome {
+                message: "Installed obtineo.".to_string(),
+                executable: Some(replacement),
+            }),
+        );
+
+        assert_eq!(app.catalog.apps[0].installed_version, None);
+        assert_eq!(
+            app.catalog.apps[0].effective_installed_version(),
+            Some("2.0.0")
+        );
     }
 
     #[test]
@@ -4703,6 +4859,7 @@ mod tests {
             status: None,
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -4747,6 +4904,7 @@ mod tests {
             ),
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -4797,6 +4955,7 @@ mod tests {
             status: None,
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -4848,6 +5007,7 @@ mod tests {
             status: None,
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
@@ -4994,6 +5154,7 @@ mod tests {
             status: None,
             should_quit: false,
             restart_after_update: false,
+            restart_executable: None,
             operation_receiver: None,
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,

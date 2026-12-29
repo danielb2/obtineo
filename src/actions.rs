@@ -11,6 +11,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateOutcome {
+    pub message: String,
+    pub executable: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageManager {
     Homebrew,
@@ -1090,7 +1096,7 @@ pub fn perform_update_cancellable<F>(
     cancel: Arc<AtomicBool>,
     password: Option<String>,
     on_progress: F,
-) -> Result<String, String>
+) -> Result<UpdateOutcome, String>
 where
     F: FnMut(Progress),
 {
@@ -1105,7 +1111,7 @@ where
 pub fn perform_update_with_progress<F>(
     app: &TrackedApp,
     mut on_progress: F,
-) -> Result<String, String>
+) -> Result<UpdateOutcome, String>
 where
     F: FnMut(Progress),
 {
@@ -1113,7 +1119,10 @@ where
     log_event(&format!("Install started for {}.", app.name));
     let result = perform_update_inner_with_progress(app, &mut on_progress);
     match &result {
-        Ok(message) => log_event(&format!("Install completed for {}: {message}", app.name)),
+        Ok(outcome) => log_event(&format!(
+            "Install completed for {}: {}",
+            app.name, outcome.message
+        )),
         Err(error) => log_event(&format!("Install failed for {}: {error}", app.name)),
     }
     clear_active_app_log();
@@ -1314,15 +1323,25 @@ pub fn uninstall_requires_root(app: &TrackedApp) -> bool {
 fn perform_update_inner_with_progress<F>(
     app: &TrackedApp,
     on_progress: &mut F,
-) -> Result<String, String>
+) -> Result<UpdateOutcome, String>
 where
     F: FnMut(Progress),
 {
     if let Some(installation) = detect_package_installation(app) {
-        return update_with_package_manager(&installation, on_progress);
+        return update_with_package_manager(&installation, on_progress).map(|message| {
+            UpdateOutcome {
+                message,
+                executable: None,
+            }
+        });
     }
     if let Some(installation) = preferred_package_installation(app) {
-        return update_with_package_manager(&installation, on_progress);
+        return update_with_package_manager(&installation, on_progress).map(|message| {
+            UpdateOutcome {
+                message,
+                executable: None,
+            }
+        });
     }
 
     let url = app
@@ -1333,9 +1352,12 @@ where
     let path = download_with_progress(url, name, |downloaded, total| {
         on_progress(Progress::Downloading { downloaded, total });
     })?;
-    let message = install_asset_with_progress(&path, app, on_progress)?;
+    let outcome = install_asset_with_progress(&path, app, on_progress)?;
     on_progress(Progress::Verifying);
-    Ok(format!("Installed {}. {message}", app.name))
+    Ok(UpdateOutcome {
+        message: format!("Installed {}. {}", app.name, outcome.message),
+        executable: outcome.executable,
+    })
 }
 
 thread_local! {
@@ -1673,7 +1695,7 @@ fn install_asset_with_progress<F>(
     path: &Path,
     app: &TrackedApp,
     on_progress: &mut F,
-) -> Result<String, String>
+) -> Result<UpdateOutcome, String>
 where
     F: FnMut(Progress),
 {
@@ -1700,15 +1722,23 @@ where
     if file_name.ends_with(".zip") {
         return install_archive(path, app, on_progress);
     }
+    let without_executable = |message| UpdateOutcome {
+        message,
+        executable: None,
+    };
     match extension.as_str() {
-        "pkg" => install_pkg(path),
-        "dmg" => install_dmg(path),
-        "msi" => install_msi(path),
-        "appimage" => install_binary_as(path, &format!("{}.AppImage", app.name))
-            .map(|target| format!("Installed executable at {}.", target.display())),
-        "deb" => install_deb(path),
-        "rpm" => install_rpm(path),
-        "exe" => install_exe(path),
+        "pkg" => install_pkg(path).map(without_executable),
+        "dmg" => install_dmg(path).map(without_executable),
+        "msi" => install_msi(path).map(without_executable),
+        "appimage" => {
+            install_binary_as(path, &format!("{}.AppImage", app.name)).map(|target| UpdateOutcome {
+                message: format!("Installed executable at {}.", target.display()),
+                executable: Some(target),
+            })
+        }
+        "deb" => install_deb(path).map(without_executable),
+        "rpm" => install_rpm(path).map(without_executable),
+        "exe" => install_exe(path).map(without_executable),
         "tar" | "gz" | "tgz" | "xz" => install_archive(path, app, on_progress),
         _ => Err(format!("Unsupported installer asset: {file_name}")),
     }
@@ -1821,7 +1851,11 @@ fn install_exe(_path: &Path) -> Result<String, String> {
     Err("EXE installation is only supported on Windows.".to_string())
 }
 
-fn install_archive<F>(path: &Path, app: &TrackedApp, on_progress: &mut F) -> Result<String, String>
+fn install_archive<F>(
+    path: &Path,
+    app: &TrackedApp,
+    on_progress: &mut F,
+) -> Result<UpdateOutcome, String>
 where
     F: FnMut(Progress),
 {
@@ -1839,11 +1873,17 @@ where
     on_progress(Progress::Installing);
     if let Ok(bundle) = find_app_bundle(&directory) {
         let target = install_app_bundle(&bundle)?;
-        return Ok(format!("Installed application at {}.", target.display()));
+        return Ok(UpdateOutcome {
+            message: format!("Installed application at {}.", target.display()),
+            executable: None,
+        });
     }
     let binary = find_binary(&directory, app)?;
     let target = install_binary(&binary, app)?;
-    Ok(format!("Installed executable at {}.", target.display()))
+    Ok(UpdateOutcome {
+        message: format!("Installed executable at {}.", target.display()),
+        executable: Some(target),
+    })
 }
 
 fn extraction_dir() -> Result<PathBuf, String> {
