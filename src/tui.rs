@@ -3562,7 +3562,12 @@ mod tests {
         app.edit_installation_method_input = "Homebrew".to_string();
         app.edit_package_name_input = "fish".to_string();
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let loaded = catalog::load_from(&directory.join("config.toml")).unwrap();
+        let loaded = catalog::load_from_paths(
+            &directory.join("config.toml"),
+            &directory.join("metadata.toml"),
+            &directory.join("catalog.json"),
+        )
+        .unwrap();
         assert_eq!(
             loaded.apps[0].url,
             "https://github.com/fish-shell/fish-shell"

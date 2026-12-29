@@ -104,7 +104,7 @@ struct AppConfig {
     executable: Option<String>,
     #[serde(default = "default_version_flag")]
     version_flag: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     installed_version: Option<String>,
     #[serde(default)]
     disabled: bool,
@@ -122,7 +122,7 @@ impl AppConfig {
             url: app.url.clone(),
             executable: app.executable.clone(),
             version_flag: app.version_flag.clone(),
-            installed_version: app.installed_version.clone(),
+            installed_version: None,
             disabled: app.disabled,
             preferred_installation_method: app.preferred_installation_method.clone(),
             package_name: app.package_name.clone(),
@@ -234,7 +234,11 @@ fn merge_storage(config: ConfigFile, data: AppData) -> Catalog {
                         .find(|app| app.id == config_app.id)
                         .cloned()
                         .unwrap_or_else(|| config_app.blank_app());
+                    let metadata_version = app.installed_version.clone();
                     config_app.apply_to(&mut app);
+                    if metadata_version.is_some() {
+                        app.installed_version = metadata_version;
+                    }
                     app
                 })
                 .collect(),
@@ -439,7 +443,7 @@ pub fn recent_log_lines(path: &Path, limit: usize) -> Vec<String> {
         .collect()
 }
 
-fn load_from_paths(
+pub fn load_from_paths(
     settings_path: &Path,
     data_path: &Path,
     legacy_path: &Path,
@@ -691,6 +695,7 @@ mod tests {
         app.latest_version = Some("4.10.0".to_string());
         app.project_description = Some("Description".to_string());
         app.installation_method = Some("Homebrew".to_string());
+        app.installed_version = Some("4.8.0".to_string());
         catalog.apps.push(app);
         save_config(&config_path, &config_from_catalog(&catalog)).unwrap();
         save_app_data(&metadata_path, &app_data_from_catalog(&catalog)).unwrap();
@@ -703,10 +708,12 @@ mod tests {
         assert!(!config_text.contains("latestVersion"));
         assert!(!config_text.contains("projectDescription"));
         assert!(!config_text.contains("installationMethod"));
+        assert!(!config_text.contains("installedVersion"));
         let metadata_text = fs::read_to_string(&metadata_path).unwrap();
         assert!(metadata_text.contains("[[apps]]"));
         assert!(metadata_text.contains("releaseNotes"));
         assert!(metadata_text.contains("latestVersion"));
+        assert!(metadata_text.contains("installedVersion"));
         assert!(!metadata_text.contains("github_token"));
 
         let config = read_projection::<ConfigFile>(&config_path).unwrap();
@@ -715,6 +722,7 @@ mod tests {
         assert_eq!(merged.github_token.as_deref(), Some("test-token"));
         assert_eq!(merged.left_panel_percent, Some(40));
         assert_eq!(merged.apps.len(), 1);
+        assert_eq!(merged.apps[0].installed_version.as_deref(), Some("4.8.0"));
         assert_eq!(
             merged.apps[0].release_notes.as_deref(),
             Some("Release notes")
@@ -732,6 +740,34 @@ mod tests {
             loaded.apps[0].release_notes.as_deref(),
             Some("Release notes")
         );
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn legacy_config_installed_version_migrates_to_metadata() {
+        let directory = scratch_dir("installed-version-migration");
+        let config_path = directory.join("config.toml");
+        let metadata_path = directory.join("metadata.toml");
+        let legacy_path = directory.join("catalog.json");
+        std::fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            &config_path,
+            r#"active_profile = "Test"
+[[apps]]
+id = "legacy-app"
+name = "fish"
+url = "https://github.com/fish-shell/fish-shell"
+installedVersion = "4.8.0"
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_from_paths(&config_path, &metadata_path, &legacy_path).unwrap();
+        assert_eq!(loaded.apps[0].installed_version.as_deref(), Some("4.8.0"));
+        let config_text = fs::read_to_string(&config_path).unwrap();
+        assert!(!config_text.contains("installedVersion"));
+        let metadata_text = fs::read_to_string(&metadata_path).unwrap();
+        assert!(metadata_text.contains("installedVersion = \"4.8.0\""));
         fs::remove_dir_all(directory).ok();
     }
 
