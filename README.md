@@ -14,7 +14,7 @@ by Obtainium and Updainium. It does not connect to or modify either project.
 - Edit, delete, disable, and re-enable applications.
 - Updates sort first and are marked with `*` plus status colors; apps sort
   alphabetically, with disabled apps last. Version columns align to the window edge.
-- Update and uninstall progress indication, a Dash activity footer, and persistent
+- Update and uninstall progress indication, a Console activity footer, and persistent
   top-level and per-app logs with explicit confirmation.
 - A local TOML catalog and keyboard-driven Ratatui dialogs.
 
@@ -60,7 +60,7 @@ Press `?` at any time for the shortcut list. The top bar also shows `| ? for hel
 - Mouse: click apps, detail tabs, and edit fields; scroll the list, details, or log viewer
 - `[` / `]` or Page Up / Page Down: scroll the details pane or log viewer
 
-The **Dash** footer shows the current status and progress plus the most recent
+The **Console** footer shows the current status and progress plus the most recent
 lines from the top-level log. The `[logs]` details tab shows only install and
 uninstall log lines for the selected application.
 

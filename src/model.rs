@@ -21,6 +21,20 @@ pub fn system_profile_name() -> String {
         .unwrap_or_else(|| std::env::consts::OS.to_string())
 }
 
+pub const OBTINEO_REPOSITORY_URL: &str = "https://github.com/danielb2/obtineo";
+
+pub fn default_obtineo_app() -> TrackedApp {
+    let mut app = TrackedApp::new(
+        "obtineo".to_string(),
+        OBTINEO_REPOSITORY_URL.to_string(),
+        Some(env!("CARGO_PKG_VERSION").to_string()),
+    );
+    app.executable = Some("obtineo".to_string());
+    app.version_flag = "--version".to_string();
+    app.preferred_installation_method = Some("GitHub release asset".to_string());
+    app
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PackageManagerVersion {

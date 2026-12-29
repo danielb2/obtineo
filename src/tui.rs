@@ -2,8 +2,8 @@ use crate::actions;
 use crate::catalog;
 use crate::checker;
 use crate::model::{
-    is_newer, parse_add_input, system_profile_name, AppProfile, Catalog, PackageManagerVersion,
-    TrackedApp, ADD_USAGE,
+    default_obtineo_app, is_newer, parse_add_input, system_profile_name, AppProfile, Catalog,
+    PackageManagerVersion, TrackedApp, ADD_USAGE, OBTINEO_REPOSITORY_URL,
 };
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
@@ -107,6 +107,7 @@ fn run_loop(
             app.poll_operation(index, operation);
         }
         app.poll_check();
+        app.poll_token_validation();
         if event::poll(Duration::from_millis(50)).map_err(|error| error.to_string())? {
             match event::read().map_err(|error| error.to_string())? {
                 Event::Key(key) => app.handle_key(key),
@@ -167,6 +168,18 @@ enum CheckMessage {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokenStatus {
+    Checking,
+    Valid(String),
+    Invalid(String),
+    Unavailable(String),
+}
+
+enum TokenMessage {
+    Finished(Result<checker::TokenValidation, String>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsField {
     Profile,
@@ -213,6 +226,9 @@ struct TuiApp {
     operation_progress: Option<actions::Progress>,
     operation_password: Option<String>,
     check_receiver: Option<mpsc::Receiver<CheckMessage>>,
+    token_receiver: Option<mpsc::Receiver<TokenMessage>>,
+    token_status: TokenStatus,
+    validated_token: Option<String>,
 }
 
 impl TuiApp {
@@ -241,6 +257,11 @@ impl TuiApp {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: None,
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(
+                "No saved token; using environment or GitHub CLI authentication.".to_string(),
+            ),
+            validated_token: None,
             operation_password: None,
         };
         let indices: Vec<usize> = app
@@ -436,6 +457,9 @@ impl TuiApp {
             KeyCode::Char('s') => {
                 self.input = self.catalog.github_token.clone().unwrap_or_default();
                 self.focus_settings_item(SettingsField::Profile);
+                if self.catalog.github_token != self.validated_token {
+                    self.start_token_validation();
+                }
                 self.status = None;
             }
             KeyCode::Char('e') => {
@@ -674,17 +698,18 @@ impl TuiApp {
                     self.status = Some(format!("Profile '{name}' already exists."));
                     return;
                 }
+                let apps = vec![default_obtineo_app()];
                 self.catalog.profiles.push(AppProfile {
                     name: name.clone(),
-                    apps: Vec::new(),
+                    apps: apps.clone(),
                 });
                 self.catalog.active_profile = name.clone();
-                self.catalog.apps.clear();
+                self.catalog.apps = apps;
                 self.check_receiver = None;
                 self.selected = 0;
                 self.input = self.catalog.github_token.clone().unwrap_or_default();
                 self.return_to_settings(SettingsField::Profile);
-                self.start_check(Vec::new());
+                self.start_check((0..self.catalog.apps.len()).collect());
                 self.status = match self.save_catalog() {
                     Ok(()) => Some(format!("Created and selected profile '{name}'.")),
                     Err(error) => Some(error),
@@ -792,6 +817,47 @@ impl TuiApp {
         }
     }
 
+    fn start_token_validation(&mut self) {
+        if self.token_receiver.is_some() {
+            return;
+        }
+        let token = self.catalog.github_token.clone();
+        self.validated_token = token.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = checker::validate_github_token(token.as_deref());
+            let _ = sender.send(TokenMessage::Finished(result));
+        });
+        self.token_receiver = Some(receiver);
+        self.token_status = TokenStatus::Checking;
+    }
+
+    fn poll_token_validation(&mut self) {
+        let Some(receiver) = self.token_receiver.take() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(TokenMessage::Finished(Ok(validation))) => {
+                self.token_status = match validation {
+                    checker::TokenValidation::Valid { login } => TokenStatus::Valid(login),
+                    checker::TokenValidation::Invalid(error) => TokenStatus::Invalid(error),
+                    checker::TokenValidation::Unavailable(message) => {
+                        TokenStatus::Unavailable(message)
+                    }
+                };
+            }
+            Ok(TokenMessage::Finished(Err(error))) => {
+                self.token_status = TokenStatus::Invalid(error);
+            }
+            Err(mpsc::TryRecvError::Empty) => self.token_receiver = Some(receiver),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.token_status = TokenStatus::Invalid(
+                    "Token validation worker stopped without a response.".to_string(),
+                );
+            }
+        }
+    }
+
     fn finish_settings(&mut self) {
         let token = self.input.trim().to_string();
         let token = (!token.is_empty()).then_some(token);
@@ -801,8 +867,16 @@ impl TuiApp {
         if save_result.is_err() {
             self.catalog.github_token = previous_token;
         }
-        self.mode = Mode::Normal;
-        self.input.clear();
+        self.focus_settings_item(SettingsField::Token);
+        self.input = token.clone().unwrap_or_default();
+        if save_result.is_ok() && token != self.validated_token {
+            self.start_token_validation();
+        } else if save_result.is_ok() && token.is_none() {
+            self.validated_token = None;
+            self.token_status = TokenStatus::Unavailable(
+                "No saved token; using environment or GitHub CLI authentication.".to_string(),
+            );
+        }
         self.status = Some(match save_result {
             Ok(()) if token.is_some() => format!(
                 "GitHub token saved. Active profile: {}.",
@@ -1385,9 +1459,18 @@ impl TuiApp {
                                 app.project_description = check.project_description;
                                 app.asset_url = check.asset_url;
                                 app.asset_name = check.asset_name;
-                                app.last_error = None;
                             }
-                            Err(error) => app.last_error = Some(error),
+                            Err(error) => {
+                                let name = self
+                                    .catalog
+                                    .apps
+                                    .get(index)
+                                    .map(|app| app.name.clone())
+                                    .unwrap_or_else(|| format!("application {index}"));
+                                actions::log_top_level(&format!(
+                                    "{name}: GitHub check failed: {error}"
+                                ));
+                            }
                         }
                     }
                 }
@@ -1622,7 +1705,10 @@ impl TuiApp {
             },
             Err(error) => {
                 if let Some(target) = self.catalog.apps.get_mut(index) {
-                    target.last_error = Some(error.clone());
+                    actions::log_top_level(&format!(
+                        "{}: GitHub check failed: {error}",
+                        target.name
+                    ));
                 }
                 self.status = Some(format!("{name}: {error}"));
                 let _ = self.save_catalog();
@@ -1850,8 +1936,8 @@ impl TuiApp {
                 );
             }
         }
-        let footer = Paragraph::new(self.dash_lines())
-            .block(Block::default().borders(Borders::ALL).title("Dash"))
+        let footer = Paragraph::new(self.console_lines())
+            .block(Block::default().borders(Borders::ALL).title("Console"))
             .wrap(Wrap { trim: false });
         frame.render_widget(footer, footer_area);
 
@@ -2225,6 +2311,17 @@ impl TuiApp {
         }
         frame.render_stateful_widget(list, list_area, &mut state);
 
+        let (status_text, status_color) = match &self.token_status {
+            TokenStatus::Checking => ("… Checking token".to_string(), Color::Yellow),
+            TokenStatus::Valid(login) => (format!("✓ Valid token ({login})"), Color::Green),
+            TokenStatus::Invalid(error) => (format!("✗ Invalid token: {error}"), Color::Red),
+            TokenStatus::Unavailable(message) => (format!("○ {message}"), Color::DarkGray),
+        };
+        frame.render_widget(
+            Paragraph::new(status_text).style(Style::default().fg(status_color)),
+            chunks[2],
+        );
+
         let masked = "*".repeat(self.input.chars().count());
         let token_title = if editing_token {
             "GitHub token (editing)"
@@ -2475,7 +2572,7 @@ impl TuiApp {
             .unwrap_or_else(|| "application".to_string())
     }
 
-    fn dash_lines(&self) -> Vec<Line<'static>> {
+    fn console_lines(&self) -> Vec<Line<'static>> {
         let status = self.status.clone().unwrap_or_else(|| "Ready.".to_string());
         let mut lines = vec![Line::from(Span::styled(
             status,
@@ -2499,9 +2596,7 @@ impl TuiApp {
 
 fn refresh_obtineo_version(catalog: &mut Catalog) {
     for app in &mut catalog.apps {
-        if app.url == "https://github.com/danielb2/obtineo"
-            && app.executable.as_deref() == Some("obtineo")
-        {
+        if app.url == OBTINEO_REPOSITORY_URL && app.executable.as_deref() == Some("obtineo") {
             app.installed_version = Some(env!("CARGO_PKG_VERSION").to_string());
             app.detected_version = Some(env!("CARGO_PKG_VERSION").to_string());
         }
@@ -3026,10 +3121,6 @@ fn overview_text(app: &TrackedApp) -> String {
             ));
         }
     }
-    text.push_str(&format!(
-        "\nerror: {}",
-        app.last_error.clone().unwrap_or_else(|| "none".to_string())
-    ));
     text
 }
 
@@ -3211,6 +3302,9 @@ mod tests {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: None,
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(String::new()),
+            validated_token: None,
             operation_password: None,
         };
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
@@ -3265,6 +3359,9 @@ mod tests {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: None,
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(String::new()),
+            validated_token: None,
             operation_password: None,
         };
 
@@ -3298,9 +3395,10 @@ mod tests {
         assert!(!content.contains("[/]"));
         assert!(content.contains("•"));
         assert!(content.contains("| ? for help"));
-        assert!(content.contains("Dash"));
+        assert!(content.contains("Console"));
         assert!(!content.contains("q quit  a add"));
         assert!(!content.contains("Fixed bugs"));
+        assert!(!content.contains("\nerror:"));
 
         app.set_details_tab(DetailsTab::ReleaseNotes);
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -3348,6 +3446,9 @@ mod tests {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: Some(std::sync::mpsc::channel().1),
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(String::new()),
+            validated_token: None,
             operation_password: None,
         };
         app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
@@ -3583,6 +3684,59 @@ mod tests {
     }
 
     #[test]
+    fn reopening_settings_does_not_revalidate_unchanged_token() {
+        let mut app = test_app(Catalog::default());
+        app.catalog.github_token = Some("unchanged-token".to_string());
+        app.validated_token = Some("unchanged-token".to_string());
+        app.token_status = TokenStatus::Valid("danielb2".to_string());
+        app.mode = Mode::Normal;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+
+        assert!(matches!(app.mode, Mode::Settings(_)));
+        assert!(app.token_receiver.is_none());
+        assert_eq!(app.token_status, TokenStatus::Valid("danielb2".to_string()));
+    }
+
+    #[test]
+    fn settings_displays_valid_and_invalid_token_status() {
+        let mut app = test_app(Catalog::default());
+        app.mode = Mode::Settings(Some(SettingsField::Token));
+        app.token_status = TokenStatus::Valid("danielb2".to_string());
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let content = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(content.contains("✓ Valid token (danielb2)"), "{content}");
+        assert!(buffer
+            .content()
+            .iter()
+            .any(|cell| { cell.fg == Color::Green && cell.symbol() == "✓" }));
+
+        app.token_status = TokenStatus::Invalid("Invalid token (401 Unauthorized).".to_string());
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let content = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(
+            content.contains("✗ Invalid token: Invalid token (401 Unauthorized)."),
+            "{content}"
+        );
+        assert!(buffer
+            .content()
+            .iter()
+            .any(|cell| { cell.fg == Color::Red && cell.symbol() == "✗" }));
+    }
+
+    #[test]
     fn settings_focus_is_visible_and_escape_unfocuses() {
         let mut app = test_app(Catalog::default());
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
@@ -3705,6 +3859,9 @@ mod tests {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: None,
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(String::new()),
+            validated_token: None,
             operation_password: None,
         };
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
@@ -3748,7 +3905,10 @@ mod tests {
         assert!(!content.contains("secret-token-r"));
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(app.mode, Mode::Normal));
+        assert!(matches!(
+            app.mode,
+            Mode::Settings(Some(SettingsField::Token))
+        ));
         assert_eq!(app.catalog.github_token.as_deref(), Some("secret-token-r"));
         let path = directory.join("config.toml");
         let loaded = catalog::load_from(&path).unwrap();
@@ -3756,15 +3916,14 @@ mod tests {
         assert_eq!(loaded.active_profile, "Alpine");
         assert_eq!(loaded.apps[0].name, "alpine-only");
 
-        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
-        app.input.clear();
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::SettingsToken));
+        app.input.clear();
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let loaded = catalog::load_from(&path).unwrap();
         assert_eq!(loaded.github_token, None);
 
-        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::CreateProfile));
         assert_eq!(app.input, system_profile_name());
@@ -3772,10 +3931,18 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Settings(_)));
         assert_eq!(app.catalog.active_profile, "Workstation");
-        assert!(app.catalog.apps.is_empty());
+        assert_eq!(app.catalog.apps.len(), 1);
+        assert_eq!(app.catalog.apps[0].url, OBTINEO_REPOSITORY_URL);
         let loaded = catalog::load_from(&path).unwrap();
         assert_eq!(loaded.active_profile, "Workstation");
         assert_eq!(loaded.profiles.len(), 3);
+        let workstation = loaded
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Workstation")
+            .unwrap();
+        assert_eq!(workstation.apps.len(), 1);
+        assert_eq!(workstation.apps[0].url, OBTINEO_REPOSITORY_URL);
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::RenameProfile));
         app.input = "Laptop".to_string();
@@ -3800,6 +3967,19 @@ mod tests {
         assert_eq!(loaded.active_profile, "macOS");
 
         drop(storage);
+    }
+
+    #[test]
+    fn overview_omits_check_errors_which_belong_in_console() {
+        let mut app = TrackedApp::new(
+            "fish".to_string(),
+            "https://github.com/fish-shell/fish-shell".to_string(),
+            Some("4.8.0".to_string()),
+        );
+        app.last_error = Some("GitHub rejected the token (401 Unauthorized).".to_string());
+        let text = overview_text(&app);
+        assert!(!text.contains("401 Unauthorized"), "{text}");
+        assert!(!text.contains("\nerror:"), "{text}");
     }
 
     #[test]
@@ -4005,6 +4185,9 @@ mod tests {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: None,
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(String::new()),
+            validated_token: None,
             operation_password: None,
         };
         let names: Vec<String> = app
@@ -4285,6 +4468,9 @@ mod tests {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: None,
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(String::new()),
+            validated_token: None,
             operation_password: None,
         };
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
@@ -4407,6 +4593,9 @@ mod tests {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: None,
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(String::new()),
+            validated_token: None,
             operation_password: None,
         };
         app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
@@ -4448,6 +4637,9 @@ mod tests {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: None,
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(String::new()),
+            validated_token: None,
             operation_password: None,
         };
 
@@ -4495,6 +4687,9 @@ mod tests {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: None,
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(String::new()),
+            validated_token: None,
             operation_password: None,
         };
         assert_eq!(app.left_panel_percent(), 40);
@@ -4543,6 +4738,9 @@ mod tests {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: None,
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(String::new()),
+            validated_token: None,
             operation_password: None,
         };
 
@@ -4686,6 +4884,9 @@ mod tests {
             operation_cancel: Arc::new(AtomicBool::new(false)),
             operation_progress: None,
             check_receiver: None,
+            token_receiver: None,
+            token_status: TokenStatus::Unavailable(String::new()),
+            validated_token: None,
             operation_password: None,
         }
     }
@@ -4844,7 +5045,7 @@ mod tests {
     }
 
     #[test]
-    fn dash_shows_status_progress_and_recent_top_level_activity() {
+    fn console_shows_status_progress_and_recent_top_level_activity() {
         let _env_guard = catalog::STORAGE_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());

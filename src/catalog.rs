@@ -1,4 +1,6 @@
-use crate::model::{default_version_flag, system_profile_name, AppProfile, Catalog, TrackedApp};
+use crate::model::{
+    default_obtineo_app, default_version_flag, system_profile_name, AppProfile, Catalog, TrackedApp,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -475,15 +477,7 @@ fn load_from_paths(
     // alongside every other application. Existing configs and metadata are
     // deliberately left untouched by this branch.
     let mut fresh = Catalog::default();
-    let mut obtineo = TrackedApp::new(
-        "obtineo".to_string(),
-        "https://github.com/danielb2/obtineo".to_string(),
-        Some(env!("CARGO_PKG_VERSION").to_string()),
-    );
-    obtineo.executable = Some("obtineo".to_string());
-    obtineo.version_flag = "--version".to_string();
-    obtineo.preferred_installation_method = Some("GitHub release asset".to_string());
-    fresh.apps.push(obtineo);
+    fresh.apps.push(default_obtineo_app());
     fresh.active_profile = system_profile_name();
     fresh.profiles.push(AppProfile {
         name: fresh.active_profile.clone(),

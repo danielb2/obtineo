@@ -14,6 +14,50 @@ pub struct CheckResult {
     pub project_description: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenValidation {
+    Valid { login: String },
+    Invalid(String),
+    Unavailable(String),
+}
+
+pub fn validate_github_token(github_token: Option<&str>) -> Result<TokenValidation, String> {
+    validate_github_token_at("https://api.github.com/user", github_token)
+}
+
+fn validate_github_token_at(
+    user_url: &str,
+    github_token: Option<&str>,
+) -> Result<TokenValidation, String> {
+    let Some(token) = github_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(TokenValidation::Unavailable(
+            "No saved token; using environment or GitHub CLI authentication.".to_string(),
+        ));
+    };
+    let response = match github_request(user_url, Some(token)).call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(401, _)) => {
+            return Ok(TokenValidation::Invalid(
+                "Invalid token (401 Unauthorized).".to_string(),
+            ));
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let user = response
+        .into_json::<Value>()
+        .map_err(|error| format!("Could not decode GitHub user response: {error}"))?;
+    let login = user
+        .get("login")
+        .and_then(Value::as_str)
+        .filter(|login| !login.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "GitHub returned an invalid user response.".to_string())?;
+    Ok(TokenValidation::Valid { login })
+}
+
 pub fn check_app(app: &TrackedApp, github_token: Option<&str>) -> Result<CheckResult, String> {
     check_repository(&app.url, github_token, app.project_description.clone())
 }
@@ -185,23 +229,39 @@ fn http_agent() -> &'static ureq::Agent {
     })
 }
 
-fn get_json(url: &str, configured_token: Option<&str>) -> Result<Value, String> {
+fn github_request(url: &str, configured_token: Option<&str>) -> ureq::Request {
     let request = http_agent()
         .get(url)
         .set("User-Agent", "obtineo/0.1")
-        .set("Accept", "application/json");
-    let request = if url.starts_with("https://api.github.com/") {
-        let token = configured_token.map(str::to_string).or_else(github_token);
-        match token {
-            Some(token) => request.set("Authorization", &format!("Bearer {token}")),
-            None => request,
-        }
+        .set("Accept", "application/vnd.github+json");
+    if let Some(token) = configured_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        request.set("Authorization", &format!("Bearer {token}"))
     } else {
         request
-    };
-    let response = request
+    }
+}
+
+fn get_json(url: &str, configured_token: Option<&str>) -> Result<Value, String> {
+    let token = configured_token.map(str::to_string).or_else(github_token);
+    let response = github_request(url, token.as_deref())
         .call()
-        .map_err(|error| format!("Could not fetch {url}: {error}"))?;
+        .map_err(|error| match error {
+            ureq::Error::Status(401, _) => {
+                "GitHub rejected the token (401 Unauthorized). Check Settings.".to_string()
+            }
+            ureq::Error::Status(403, ref response) => {
+                let remaining = response.header("X-RateLimit-Remaining");
+                if remaining == Some("0") {
+                    "GitHub API rate limit exceeded. Check Settings or try later.".to_string()
+                } else {
+                    format!("GitHub API request forbidden: {error}")
+                }
+            }
+            _ => format!("Could not fetch {url}: {error}"),
+        })?;
     response
         .into_json::<Value>()
         .map_err(|error| format!("Could not decode {url}: {error}"))
@@ -348,6 +408,50 @@ fn asset_score(name: &str, platform: &str, architecture: &str, musl: bool) -> i3
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn serve_user_response(
+        status: u16,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            use std::io::{Read, Write};
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request);
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        (format!("http://{address}/user"), handle)
+    }
+
+    #[test]
+    fn validates_github_token_against_user_endpoint() {
+        let (url, server) = serve_user_response(200, r#"{"login":"danielb2"}"#);
+        assert_eq!(
+            validate_github_token_at(&url, Some("valid-token")).unwrap(),
+            TokenValidation::Valid {
+                login: "danielb2".to_string()
+            }
+        );
+        server.join().unwrap();
+
+        let (url, server) = serve_user_response(401, r#"{"message":"Bad credentials"}"#);
+        assert_eq!(
+            validate_github_token_at(&url, Some("invalid-token")).unwrap(),
+            TokenValidation::Invalid("Invalid token (401 Unauthorized).".to_string())
+        );
+        server.join().unwrap();
+
+        assert!(matches!(
+            validate_github_token_at(&url, None).unwrap(),
+            TokenValidation::Unavailable(_)
+        ));
+    }
 
     #[test]
     fn reads_repository_description() {
