@@ -2,6 +2,13 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.8.0 - 2026-12-29
+
+### Features
+- Added application profiles with independent app settings, automatic migration of existing apps, and profile creation, renaming, deletion, and switching.
+- Added a five-row scrollable profile selector, keyboard and mouse Settings navigation, and global `Ctrl+D` quitting.
+- Added detected installation paths to Overview and refreshed Obtineo's own installed version at startup.
+
 ## 0.7.0 - 2026-12-29
 
 ### Features
