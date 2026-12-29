@@ -2,6 +2,17 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.10.0 - 2026-12-29
+
+### Fixes
+- Cleared manual installed-version overrides after successful updates and refreshed app rows from the installed binary.
+- Restarted self-updated executables from their installed paths, including Alpine Linux, so the dashboard shows the new version.
+- Removed the redundant `r` check-all alias and improved shortcut modal spacing and margins.
+
+### Release tooling
+- Reduced release binary size with size-focused optimization.
+- Enabled Announcements discussions for new GitHub releases.
+
 ## 0.9.0 - 2026-12-29
 
 ### Features
