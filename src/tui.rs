@@ -524,7 +524,7 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('c') => self.check_selected(),
-            KeyCode::Char('C') | KeyCode::Char('r') => self.check_all(),
+            KeyCode::Char('C') => self.check_all(),
             KeyCode::Char('u') => {
                 if let Some(index) = self.selected_index() {
                     self.request_update(index);
@@ -2242,6 +2242,16 @@ impl TuiApp {
 
         let block = Block::default().borders(Borders::ALL).title(title);
         let inner = block.inner(area);
+        let inner = if matches!(self.mode, Mode::Help) {
+            Rect::new(
+                inner.x.saturating_add(1),
+                inner.y,
+                inner.width.saturating_sub(2),
+                inner.height,
+            )
+        } else {
+            inner
+        };
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
         if let Some(input) = input {
@@ -2740,15 +2750,15 @@ const DETAILS_TAB_HEIGHT: u16 = 1;
 const DETAILS_TAB_TITLES: [&str; 3] = ["overview", "release notes", "logs"];
 const SHORTCUT_HELP: &str = "\
 [Ctrl+D] quit from anywhere
-[q]uit
-[a]dd
-[e]dit
-[U]ninstall
-[u]pdate
+[q] quit
+[a] add
+[e] edit
+[U] uninstall
+[u] update
 [x] delete
-[s]ettings
-[l]og
-[c]heck
+[s] settings
+[l] log
+[c] check
 [C] check all
 [d] disable
 [?] help
@@ -5202,15 +5212,15 @@ mod tests {
         let content = rendered_content(&mut app, 110, 40);
         assert!(content.contains("Shortcuts"));
         for shortcut in [
-            "[q]uit",
-            "[a]dd",
-            "[e]dit",
-            "[U]ninstall",
-            "[u]pdate",
+            "[q] quit",
+            "[a] add",
+            "[e] edit",
+            "[U] uninstall",
+            "[u] update",
             "[x] delete",
-            "[s]ettings",
-            "[l]og",
-            "[c]heck",
+            "[s] settings",
+            "[l] log",
+            "[c] check",
             "[C] check all",
             "[d] disable",
             "[?] help",
@@ -5218,6 +5228,19 @@ mod tests {
             assert!(content.contains(shortcut), "missing shortcut {shortcut}");
         }
         assert!(content.contains("| ? for help"));
+        let terminal_area = Rect::new(0, 0, 110, 40);
+        let modal_area = content_dialog_area(
+            terminal_area,
+            "Shortcuts",
+            SHORTCUT_HELP,
+            None,
+            "Esc / ? / q close",
+        );
+        let modal = rendered_rect_content(&mut app, 110, 40, modal_area);
+        assert!(
+            modal.contains("│ [q] quit"),
+            "shortcut text should have a one-cell margin from the modal border"
+        );
         assert!(SHORTCUT_HELP.lines().count() > 10);
         assert!(SHORTCUT_HELP.lines().any(|line| line == "[C] check all"));
         assert!(SHORTCUT_HELP.lines().any(|line| line == "[d] disable"));
@@ -5233,6 +5256,13 @@ mod tests {
             .status
             .as_deref()
             .is_some_and(|status| status.contains("No enabled applications")));
+    }
+
+    #[test]
+    fn lowercase_r_does_not_check_all_apps() {
+        let mut app = test_app(Catalog::default());
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(app.status.is_none());
     }
 
     #[test]
