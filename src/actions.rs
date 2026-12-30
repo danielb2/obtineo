@@ -501,10 +501,7 @@ fn parse_package_version(output: &Output) -> Option<String> {
     parse_version_output(&stdout).or_else(|| {
         stdout.lines().rev().find_map(|line| {
             let value = line.split_whitespace().last()?;
-            let value = value.trim_matches(|character: char| {
-                !character.is_ascii_alphanumeric() && !"-_.+".contains(character)
-            });
-            (value.chars().any(|character| character.is_ascii_digit())).then(|| value.to_string())
+            clean_version(value)
         })
     })
 }
@@ -1042,11 +1039,20 @@ fn normalize_token(token: &str) -> &str {
 
 fn clean_version(token: &str) -> Option<String> {
     let cleaned = normalize_token(token);
-    if cleaned.chars().any(|character| character.is_ascii_digit()) {
-        Some(cleaned.to_string())
-    } else {
-        None
+    if !cleaned.chars().any(|character| character.is_ascii_digit()) {
+        return None;
     }
+
+    // Build identifiers such as Blood's `#33f2e756` are not release versions.
+    // Keep numeric build versions and ordinary semantic versions intact.
+    let looks_like_hex_hash = cleaned.len() >= 7
+        && cleaned
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+        && cleaned
+            .chars()
+            .any(|character| character.is_ascii_alphabetic());
+    (!looks_like_hex_hash).then(|| cleaned.to_string())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2328,6 +2334,13 @@ mod tests {
             parse_version_output("myapp -v 1.2.3"),
             Some("1.2.3".to_string())
         );
+        assert_eq!(
+            parse_version_output(
+                "blood 0.0.26\n━━━━━────────────────\ncompiler  #26b18274\nstore     #33f2e756\nhost      aarch64-apple-darwin"
+            ),
+            Some("0.0.26".to_string())
+        );
+        assert_eq!(parse_version_output("blood #33f2e756"), None);
     }
 
     #[test]
