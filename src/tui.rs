@@ -1921,22 +1921,19 @@ impl TuiApp {
                 empty_area,
             );
         }
-        let divider_area = Rect::new(
+        let seam = Rect::new(
             list_area.x.saturating_add(list_area.width),
             list_area.y,
             1,
             list_area.height,
         );
-        let divider_area = clip_rect(divider_area, frame.area());
-        if divider_area.width > 0 && divider_area.height > 0 {
+        let seam = clip_rect(seam, frame.area());
+        if seam.width > 0 && seam.height > 0 {
             frame.render_widget(
-                Block::default()
-                    .borders(Borders::LEFT)
-                    .style(Style::default().fg(theme::MUTED)),
-                divider_area,
+                Block::default().style(Style::default().bg(theme::PANEL)),
+                seam,
             );
         }
-
         let selected_app = sorted_indices
             .get(self.selected)
             .and_then(|index| self.catalog.apps.get(*index))
@@ -5101,6 +5098,8 @@ mod tests {
             dashboard_layout(Rect::new(0, 0, 100, 30), app.left_panel_percent());
         assert!((39..=40).contains(&list_area.width));
         assert!(details_area.width > list_area.width);
+        assert_eq!(list_area.x + list_area.width + 1, details_area.x);
+        assert_eq!(list_area.width + 1 + details_area.width, 100);
         assert_eq!(panel_percent_from_mouse(list_area, details_area, 60), 60);
         assert_eq!(panel_percent_from_mouse(list_area, details_area, 0), 20);
         assert_eq!(panel_percent_from_mouse(list_area, details_area, 99), 80);
