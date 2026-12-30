@@ -2,6 +2,11 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.11.1 - 2026-12-30
+
+### Version detection
+- Ignore hexadecimal build identifiers when parsing command output, so applications such as Blood report their actual release version.
+
 ## 0.11.0 - 2026-12-30
 
 ### Dashboard and navigation
