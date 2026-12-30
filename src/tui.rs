@@ -5,6 +5,7 @@ use crate::model::{
     default_obtineo_app, is_newer, parse_add_input, system_profile_name, AppProfile, Catalog,
     PackageManagerVersion, TrackedApp, ADD_USAGE, OBTINEO_REPOSITORY_URL,
 };
+use crate::theme;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
     MouseButton, MouseEvent, MouseEventKind,
@@ -16,7 +17,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
@@ -1879,13 +1880,13 @@ impl TuiApp {
             .filter(|app| app.update_available())
             .count();
         let header = Paragraph::new(format!(
-            "Obtineo v{}  |  profile: {}  |  {} tracked  |  {update_count} updates available  | ? for help",
+            "Obtineo v{}  |  profile: {}  |  {} tracked  |  {update_count} updates available  |  ? help",
             env!("CARGO_PKG_VERSION"),
             self.catalog.active_profile,
             self.catalog.apps.len()
         ))
-        .style(Style::default().fg(Color::Cyan))
-        .block(Block::default().borders(Borders::ALL).title("Dashboard"));
+        .style(Style::default().fg(theme::ACCENT))
+        .block(theme::command_header("Obtineo / application release console"));
         frame.render_widget(header, header_area);
 
         let sorted_indices = self.sorted_app_indices();
@@ -1907,15 +1908,19 @@ impl TuiApp {
             list_state.select(Some(self.selected.min(items.len() - 1)));
         }
         let list = List::new(items)
-            .block(Block::default().borders(Borders::ALL).title("Applications"))
-            .highlight_style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("> ");
+            .block(theme::panel("Applications"))
+            .highlight_style(theme::selected())
+            .highlight_symbol("▌ ");
         frame.render_stateful_widget(list, list_area, &mut list_state);
+        if self.catalog.apps.is_empty() {
+            let empty_area = Block::default().borders(Borders::ALL).inner(list_area);
+            frame.render_widget(
+                Paragraph::new("No applications yet.\n\nPress 'a' to add one.")
+                    .style(theme::muted())
+                    .wrap(Wrap { trim: false }),
+                empty_area,
+            );
+        }
         let divider_area = Rect::new(
             list_area.x.saturating_add(list_area.width),
             list_area.y,
@@ -1927,7 +1932,7 @@ impl TuiApp {
             frame.render_widget(
                 Block::default()
                     .borders(Borders::LEFT)
-                    .style(Style::default().fg(Color::DarkGray)),
+                    .style(Style::default().fg(theme::MUTED)),
                 divider_area,
             );
         }
@@ -1936,9 +1941,7 @@ impl TuiApp {
             .get(self.selected)
             .and_then(|index| self.catalog.apps.get(*index))
             .cloned();
-        let detail_block = Block::default()
-            .borders(Borders::ALL)
-            .title("Details (J/K to scroll)");
+        let detail_block = theme::panel("Release details");
         frame.render_widget(Clear, details_area);
         frame.render_widget(detail_block, details_area);
         let tabs = details_tab_rects(details_area);
@@ -1952,7 +1955,7 @@ impl TuiApp {
         for bullet_area in details_tab_bullet_rects(details_area) {
             if bullet_area.width > 0 && bullet_area.height > 0 {
                 frame.render_widget(
-                    Paragraph::new(" • ").style(Style::default().fg(Color::DarkGray)),
+                    Paragraph::new("  ·  ").style(Style::default().fg(theme::MUTED)),
                     bullet_area,
                 );
             }
@@ -1961,7 +1964,7 @@ impl TuiApp {
         match (&selected_app, self.details_tab) {
             (Some(app), DetailsTab::Overview) => {
                 frame.render_widget(
-                    Paragraph::new(overview_text(app))
+                    Paragraph::new(overview_lines(app))
                         .wrap(Wrap { trim: false })
                         .scroll((self.detail_scroll, 0)),
                     content_area,
@@ -2000,7 +2003,7 @@ impl TuiApp {
             }
         }
         let footer = Paragraph::new(self.console_lines())
-            .block(Block::default().borders(Borders::ALL).title("Console"))
+            .block(theme::panel("Console"))
             .wrap(Wrap { trim: false });
         frame.render_widget(footer, footer_area);
 
@@ -2030,7 +2033,7 @@ impl TuiApp {
                 selected + 1,
                 profile_count
             );
-            let block = Block::default().borders(Borders::ALL).title(title);
+            let block = theme::dialog(title);
             let inner = block.inner(area);
             frame.render_widget(Clear, area);
             frame.render_widget(block, area);
@@ -2042,11 +2045,9 @@ impl TuiApp {
                 .map(|profile| ListItem::new(profile.name.clone()))
                 .collect();
             let selected_row = selected.saturating_sub(offset);
-            let list = List::new(items).highlight_symbol("› ").highlight_style(
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            );
+            let list = List::new(items)
+                .highlight_symbol("▌ ")
+                .highlight_style(theme::selected());
             frame.render_widget(Clear, inner);
             let mut state = ListState::default();
             state.select(Some(selected_row));
@@ -2057,7 +2058,7 @@ impl TuiApp {
                 let scrollbar = Rect::new(scrollbar_x, inner.y, 1, inner.height);
                 frame.render_widget(
                     Paragraph::new("·".repeat(scrollbar.height as usize))
-                        .style(Style::default().fg(Color::DarkGray)),
+                        .style(Style::default().fg(theme::MUTED)),
                     scrollbar,
                 );
                 let thumb_size =
@@ -2069,7 +2070,7 @@ impl TuiApp {
                 let thumb = Rect::new(scrollbar.x, scrollbar.y + thumb_y, 1, thumb_size);
                 frame.render_widget(
                     Paragraph::new("█".repeat(thumb.height as usize))
-                        .style(Style::default().fg(Color::Cyan)),
+                        .style(Style::default().fg(theme::ACCENT)),
                     thumb,
                 );
             }
@@ -2091,14 +2092,14 @@ impl TuiApp {
                 Some(self.input.as_str()),
                 "Enter save  Esc cancel",
             );
-            let block = Block::default().borders(Borders::ALL).title(title);
+            let block = theme::dialog(title);
             frame.render_widget(Clear, area);
             let inner = block.inner(area);
             frame.render_widget(block, area);
             frame.render_widget(
-                Paragraph::new(format!("> {}", self.input))
-                    .block(Block::default().borders(Borders::ALL).title("Profile name"))
-                    .style(Style::default().fg(Color::Yellow)),
+                Paragraph::new(format!("› {}", self.input))
+                    .block(theme::input("Profile name", true))
+                    .style(theme::accent()),
                 inner,
             );
             return;
@@ -2114,9 +2115,7 @@ impl TuiApp {
                 None,
                 "y confirm  n / Esc cancel",
             );
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title("Delete profile");
+            let block = theme::dialog_with_border("Delete profile", theme::DANGER);
             let inner = block.inner(area);
             frame.render_widget(Clear, area);
             frame.render_widget(block, area);
@@ -2240,7 +2239,7 @@ impl TuiApp {
             &controls,
         );
 
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = theme::dialog(title);
         let inner = block.inner(area);
         let inner = if matches!(self.mode, Mode::Help) {
             Rect::new(
@@ -2267,9 +2266,9 @@ impl TuiApp {
                 Paragraph::new(instructions).wrap(Wrap { trim: false }),
                 chunks[0],
             );
-            let input_widget = Paragraph::new(format!("> {input}"))
-                .block(Block::default().borders(Borders::ALL).title("Input"))
-                .style(Style::default().fg(Color::Yellow));
+            let input_widget = Paragraph::new(format!("› {input}"))
+                .block(theme::input("Input", true))
+                .style(theme::accent());
             frame.render_widget(input_widget, chunks[1]);
             frame.render_widget(Paragraph::new(controls), chunks[2]);
         } else {
@@ -2349,7 +2348,7 @@ impl TuiApp {
         };
         let editing_token = matches!(self.mode, Mode::SettingsToken);
         let (area, chunks) = self.settings_dialog_rects(frame.area());
-        let block = Block::default().borders(Borders::ALL).title("Settings");
+        let block = theme::dialog("Settings");
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
         frame.render_widget(
@@ -2361,12 +2360,9 @@ impl TuiApp {
             ListItem::new(format!("Profile: {}", self.catalog.active_profile)),
             ListItem::new("GitHub token"),
         ];
-        let list = List::new(items).highlight_symbol("> ").highlight_style(
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        );
+        let list = List::new(items)
+            .highlight_symbol("▌ ")
+            .highlight_style(theme::selected());
         let list_area = chunks[1];
         frame.render_widget(Clear, list_area);
         let mut state = ListState::default();
@@ -2385,20 +2381,20 @@ impl TuiApp {
         } else {
             "GitHub token"
         };
-        let input = Paragraph::new(format!("> {masked}"))
-            .block(Block::default().borders(Borders::ALL).title(token_title))
-            .style(Style::default().fg(if editing_token {
-                Color::Yellow
+        let input = Paragraph::new(format!("› {masked}"))
+            .block(theme::input(token_title, editing_token))
+            .style(if editing_token {
+                theme::accent()
             } else {
-                Color::Gray
-            }));
+                theme::muted()
+            });
         frame.render_widget(input, chunks[3]);
 
         let status_color = match self.token_status {
-            TokenStatus::Checking => Color::Yellow,
-            TokenStatus::Valid(_) => Color::Green,
-            TokenStatus::Invalid(_) => Color::Red,
-            TokenStatus::Unavailable(_) => Color::DarkGray,
+            TokenStatus::Checking => theme::WARNING,
+            TokenStatus::Valid(_) => theme::SUCCESS,
+            TokenStatus::Invalid(_) => theme::DANGER,
+            TokenStatus::Unavailable(_) => theme::MUTED,
         };
         frame.render_widget(
             Paragraph::new(self.token_status_text())
@@ -2436,9 +2432,7 @@ impl TuiApp {
             Some(self.input.as_str()),
             "Enter authenticate  Esc cancel",
         );
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Administrator password");
+        let block = theme::dialog_with_border("Administrator password", theme::WARNING);
         let inner = block.inner(area);
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
@@ -2455,9 +2449,9 @@ impl TuiApp {
             chunks[0],
         );
         let masked = "*".repeat(self.input.chars().count());
-        let input = Paragraph::new(format!("> {masked}"))
-            .block(Block::default().borders(Borders::ALL).title("Password"))
-            .style(Style::default().fg(Color::Yellow));
+        let input = Paragraph::new(format!("› {masked}"))
+            .block(theme::input("Password", true))
+            .style(theme::accent());
         frame.render_widget(input, chunks[1]);
         frame.render_widget(Paragraph::new("Enter authenticate  Esc cancel"), chunks[2]);
     }
@@ -2486,9 +2480,7 @@ impl TuiApp {
             .unwrap_or_else(|_| "No activity log entries yet.".to_string());
         let text = format!("{}\n\n{content}", path.display());
         let area = log_dialog_area(frame.area(), &text);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Activity log (j/k to scroll)");
+        let block = theme::dialog("Activity log (j/k to scroll)");
         let inner = block.inner(area);
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
@@ -2502,9 +2494,7 @@ impl TuiApp {
 
     fn draw_edit_dialog(&mut self, frame: &mut Frame, index: usize) {
         let area = self.edit_dialog_area(frame.area(), index);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Edit application");
+        let block = theme::dialog("Edit application");
         let inner = block.inner(area);
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
@@ -2649,18 +2639,18 @@ impl TuiApp {
         let status = self.status.clone().unwrap_or_else(|| "Ready.".to_string());
         let mut lines = vec![Line::from(Span::styled(
             status,
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(theme::ACCENT),
         ))];
         if let Some(progress) = self.operation_progress {
             lines.push(Line::from(Span::styled(
                 progress.label(),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme::WARNING),
             )));
         }
         for entry in catalog::recent_log_lines(&catalog::log_path(), 3) {
             lines.push(Line::from(Span::styled(
                 entry,
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme::MUTED),
             )));
         }
         lines
@@ -2771,7 +2761,7 @@ fn details_tab_rects(area: Rect) -> [Rect; 3] {
     let mut offset = 0u16;
     let mut rects = [Rect::new(inner.x, inner.y, 0, DETAILS_TAB_HEIGHT); 3];
     for (index, title) in DETAILS_TAB_TITLES.iter().enumerate() {
-        let width = (title.chars().count() + 2) as u16;
+        let width = (title.chars().count() + 4) as u16;
         rects[index] = clip_rect(
             Rect::new(
                 inner.x.saturating_add(offset),
@@ -2781,7 +2771,7 @@ fn details_tab_rects(area: Rect) -> [Rect; 3] {
             ),
             inner,
         );
-        offset = offset.saturating_add(width).saturating_add(3);
+        offset = offset.saturating_add(width).saturating_add(1);
     }
     rects
 }
@@ -2813,14 +2803,16 @@ fn draw_detail_tab(frame: &mut Frame, area: Rect, title: &str, selected: bool) {
         return;
     }
     let style = if selected {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
+        theme::selected()
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(theme::MUTED)
     };
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(format!("[{title}]")).style(style), area);
+    let marker = if selected { "› " } else { "  " };
+    frame.render_widget(
+        Paragraph::new(format!("{marker}{title}")).style(style),
+        area,
+    );
 }
 
 fn markdown_lines(markdown: &str, width: u16) -> Vec<Line<'static>> {
@@ -2836,52 +2828,52 @@ impl RichTextTheme for ObtineoTheme {
         Generation(1)
     }
     fn get_text_color(&self) -> Color {
-        Color::White
+        theme::TEXT
     }
     fn get_muted_text_color(&self) -> Color {
-        Color::DarkGray
+        theme::MUTED
     }
     fn get_primary_color(&self) -> Color {
-        Color::Cyan
+        theme::ACCENT
     }
     fn get_secondary_color(&self) -> Color {
-        Color::Blue
+        theme::INFO
     }
     fn get_info_color(&self) -> Color {
-        Color::LightBlue
+        theme::INFO
     }
     fn get_background_color(&self) -> Color {
-        Color::Black
+        theme::BASE
     }
     fn get_border_color(&self) -> Color {
-        Color::DarkGray
+        theme::BORDER
     }
     fn get_focused_border_color(&self) -> Color {
-        Color::White
+        theme::ACCENT
     }
     fn get_popup_selected_background(&self) -> Color {
-        Color::DarkGray
+        theme::SELECTED
     }
     fn get_popup_selected_text_color(&self) -> Color {
-        Color::White
+        theme::TEXT
     }
     fn get_json_key_color(&self) -> Color {
-        Color::LightCyan
+        theme::ACCENT
     }
     fn get_json_string_color(&self) -> Color {
-        Color::Green
+        theme::SUCCESS
     }
     fn get_json_number_color(&self) -> Color {
-        Color::Yellow
+        theme::WARNING
     }
     fn get_json_bool_color(&self) -> Color {
-        Color::Magenta
+        theme::INFO
     }
     fn get_json_null_color(&self) -> Color {
-        Color::DarkGray
+        theme::MUTED
     }
     fn get_accent_yellow(&self) -> Color {
-        Color::Yellow
+        theme::WARNING
     }
 }
 
@@ -2901,7 +2893,7 @@ fn draw_operation_progress(
     };
     let instructions = format!("{name}\nPlease wait.");
     let area = content_dialog_area(frame.area(), title, &instructions, Some(""), controls);
-    let block = Block::default().borders(Borders::ALL).title(title);
+    let block = theme::dialog_with_border(title, theme::ACCENT);
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
@@ -2916,9 +2908,12 @@ fn draw_operation_progress(
     frame.render_widget(Paragraph::new(instructions), chunks[0]);
     let ratio = progress.ratio().clamp(0.0, 1.0);
     let filled = ((ratio * 10.0).round() as usize).min(10);
-    let bar = format!("[{}{}]", "=".repeat(filled), " ".repeat(10 - filled));
+    let bar = format!("[{}{}]", "━".repeat(filled), "─".repeat(10 - filled));
     let label = format!("{} {}%", progress.label(), (ratio * 100.0).round() as u8);
-    frame.render_widget(Paragraph::new(format!("{bar} {label}")), chunks[1]);
+    frame.render_widget(
+        Paragraph::new(format!("{bar} {label}")).style(theme::accent()),
+        chunks[1],
+    );
     frame.render_widget(Paragraph::new(controls), chunks[2]);
 }
 
@@ -2943,7 +2938,7 @@ fn app_row(
     let name = ljust(&display_name, width.saturating_sub(version_block_width));
     let status_style = version_style(app);
     let name_style = if app.disabled {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(theme::MUTED)
     } else {
         status_style
     };
@@ -2951,7 +2946,7 @@ fn app_row(
         Span::styled(name, name_style),
         Span::styled(current, status_style),
         Span::raw(" "),
-        Span::styled(arrow, Style::default().fg(Color::DarkGray)),
+        Span::styled(arrow, Style::default().fg(theme::MUTED)),
         Span::styled(latest, status_style),
     ])
 }
@@ -3120,20 +3115,20 @@ fn update_readiness(app: &TrackedApp) -> Result<(), String> {
 
 fn version_style(app: &TrackedApp) -> Style {
     if app.disabled {
-        return Style::default().fg(Color::DarkGray);
+        return Style::default().fg(theme::MUTED);
     }
     if app.update_available() {
-        return Style::default().fg(Color::Yellow);
+        return Style::default().fg(theme::WARNING);
     }
     match (
         app.effective_installed_version(),
         app.latest_version.as_deref(),
     ) {
         (Some(installed), Some(latest)) if !versions_match(installed, latest) => {
-            Style::default().fg(Color::Red)
+            Style::default().fg(theme::DANGER)
         }
-        (Some(_), Some(_)) => Style::default().fg(Color::Green),
-        _ => Style::default().fg(Color::Indexed(250)),
+        (Some(_), Some(_)) => Style::default().fg(theme::SUCCESS),
+        _ => Style::default().fg(theme::MUTED),
     }
 }
 
@@ -3144,9 +3139,9 @@ fn ljust(value: &str, width: usize) -> String {
     result
 }
 
+#[cfg(test)]
 fn overview_text(app: &TrackedApp) -> String {
     let name = app.name.clone();
-    let underline = "-".repeat(name.chars().count().max(4));
     let description = app
         .project_description
         .as_deref()
@@ -3169,7 +3164,7 @@ fn overview_text(app: &TrackedApp) -> String {
         .or(app.installation_method.as_deref())
         .unwrap_or("unknown");
     let mut text = format!(
-        "{name}\n{underline}\n\n{description}\n\nurl: {}\nstatus: {status}\ninstallation: {selected_method}\ninstallation path: {}\ncli: {}\ninstalled: {installed}{override_note}\nlatest: {}\nlatest release date: {}",
+        "{name}\n\n{description}\n\nurl: {}\nstatus: {status}\ninstallation: {selected_method}\ninstallation path: {}\ncli: {}\ninstalled: {installed}{override_note}\nlatest: {}\nlatest release date: {}",
         app.url,
         app.installation_path.as_deref().unwrap_or("not detected"),
         app.executable
@@ -3197,6 +3192,118 @@ fn overview_text(app: &TrackedApp) -> String {
     text
 }
 
+fn overview_lines(app: &TrackedApp) -> Vec<Line<'static>> {
+    let description = app
+        .project_description
+        .clone()
+        .unwrap_or_else(|| "No project description available.".to_string());
+    let status = if app.disabled { "disabled" } else { "enabled" };
+    let status_style = if app.disabled {
+        theme::muted()
+    } else {
+        theme::success()
+    };
+    let installed = app
+        .effective_installed_version()
+        .unwrap_or("not detected")
+        .to_string();
+    let override_note = if app.installed_version.is_some() {
+        "  (manual override)"
+    } else {
+        ""
+    };
+    let method = app
+        .preferred_installation_method
+        .as_deref()
+        .filter(|method| !method.eq_ignore_ascii_case("auto"))
+        .or(app.installation_method.as_deref())
+        .unwrap_or("unknown")
+        .to_string();
+    let latest = app
+        .latest_version
+        .clone()
+        .unwrap_or_else(|| "not checked".to_string());
+    let path = app
+        .installation_path
+        .clone()
+        .unwrap_or_else(|| "not detected".to_string());
+    let command = app
+        .executable
+        .as_deref()
+        .map(|executable| format!("{executable} {}", app.version_flag))
+        .unwrap_or_else(|| "not set".to_string());
+    let mut lines = vec![
+        Line::from(Span::styled(app.name.clone(), theme::accent())),
+        Line::from(Span::styled(description, theme::muted())),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("status:  ", theme::muted()),
+            Span::styled(status, status_style),
+        ]),
+        Line::from(vec![
+            Span::styled("installed:  ", theme::muted()),
+            Span::styled(installed, theme::text()),
+            Span::styled(override_note, theme::warning()),
+        ]),
+        Line::from(vec![
+            Span::styled("latest:     ", theme::muted()),
+            Span::styled(latest, theme::text()),
+        ]),
+        Line::from(vec![
+            Span::styled("released:   ", theme::muted()),
+            Span::styled(
+                release_date_label(app.latest_release_date.as_deref()),
+                theme::text(),
+            ),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("url:  ", theme::muted()),
+            Span::styled(app.url.clone(), theme::text()),
+        ]),
+        Line::from(vec![
+            Span::styled("installation:  ", theme::muted()),
+            Span::styled(method, theme::text()),
+        ]),
+        Line::from(vec![
+            Span::styled("installation path:  ", theme::muted()),
+            Span::styled(path, theme::text()),
+        ]),
+        Line::from(vec![
+            Span::styled("cli:  ", theme::muted()),
+            Span::styled(command, theme::text()),
+        ]),
+    ];
+    if let Some(package_name) = app.package_name.clone().filter(|name| !name.is_empty()) {
+        lines.push(Line::from(vec![
+            Span::styled("package name:  ", theme::muted()),
+            Span::styled(package_name, theme::text()),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "Package manager latest",
+        theme::accent(),
+    )));
+    if app.package_manager_versions.is_empty() {
+        lines.push(Line::from(Span::styled("  not checked", theme::muted())));
+    } else {
+        for entry in &app.package_manager_versions {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {:<12}", entry.manager), theme::muted()),
+                Span::styled(
+                    entry
+                        .version
+                        .clone()
+                        .unwrap_or_else(|| "not found".to_string()),
+                    theme::text(),
+                ),
+            ]));
+        }
+    }
+    lines
+}
+
 fn release_date_label(value: Option<&str>) -> String {
     value
         .and_then(|value| value.split('T').next())
@@ -3211,14 +3318,13 @@ fn edit_field_widget(title: &str, value: &str, active: bool) -> Paragraph<'stati
     } else {
         title.to_string()
     };
-    let style = if active {
-        Style::default().fg(Color::Yellow)
-    } else {
-        Style::default()
-    };
-    Paragraph::new(format!("> {value}"))
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .style(style)
+    Paragraph::new(format!("› {value}"))
+        .block(theme::input(title, active))
+        .style(if active {
+            theme::accent()
+        } else {
+            theme::text()
+        })
 }
 
 fn wrapped_lines(text: &str, width: usize) -> usize {
@@ -3381,12 +3487,23 @@ mod tests {
             validated_token: None,
             operation_password: None,
         };
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let content = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(content.contains("No applications yet."));
+        assert!(content.contains("Press 'a' to add one."));
+
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Add));
         app.input = "https://github.com/fish-shell/fish-shell".to_string();
 
-        let backend = TestBackend::new(100, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let content = terminal
             .backend()
@@ -3452,24 +3569,28 @@ mod tests {
             .collect::<String>();
         assert!(content.contains(&format!("Obtineo v{}", env!("CARGO_PKG_VERSION"))));
         assert!(content.contains("profile: macOS"));
-        assert!(content.contains("----------"));
+        assert!(content.contains("fish-shell"));
         assert!(content.contains("A friendly command line shell."));
-        assert!(content.contains("url: https://github.com/fish-shell/fish-shell"));
+        assert!(content.contains("url:"));
+        assert!(content.contains("https://github.com/fish-shell/fish-shell"));
         assert!(content.contains("status: "));
         assert!(content.contains("enabled"));
-        assert!(content.contains("installation: Homebrew"));
-        assert!(content.contains("installed: 3.6.0"));
-        assert!(content.contains("latest release date: 2026-11-16"));
+        assert!(content.contains("installation:"));
+        assert!(content.contains("Homebrew"));
+        assert!(content.contains("installed:"));
+        assert!(content.contains("3.6.0"));
+        assert!(content.contains("released:"));
+        assert!(content.contains("2026-11-16"));
         assert!(!content.contains("Detected:"));
         assert!(!content.contains("Override:"));
-        assert!(content.contains("[overview]"));
-        assert!(content.contains("[release notes]"));
-        assert!(content.contains("[logs]"));
-        assert!(!content.contains("[update]"));
-        assert!(content.contains("Details (J/K to scroll)"));
+        assert!(content.contains("overview"));
+        assert!(content.contains("release notes"));
+        assert!(content.contains("logs"));
+        assert!(!content.contains("update]"));
+        assert!(content.contains("Release details"));
         assert!(!content.contains("[/]"));
-        assert!(content.contains("•"));
-        assert!(content.contains("| ? for help"));
+        assert!(content.contains("·"));
+        assert!(content.contains("? help"));
         assert!(content.contains("Console"));
         assert!(!content.contains("q quit  a add"));
         assert!(!content.contains("Fixed bugs"));
@@ -3797,7 +3918,7 @@ mod tests {
         assert!(buffer
             .content()
             .iter()
-            .any(|cell| { cell.fg == Color::Green && cell.symbol() == "✓" }));
+            .any(|cell| { cell.fg == theme::SUCCESS && cell.symbol() == "✓" }));
 
         app.token_status = TokenStatus::Invalid("Invalid token (401 Unauthorized).".to_string());
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -3814,7 +3935,7 @@ mod tests {
         assert!(buffer
             .content()
             .iter()
-            .any(|cell| { cell.fg == Color::Red && cell.symbol() == "✗" }));
+            .any(|cell| { cell.fg == theme::DANGER && cell.symbol() == "✗" }));
     }
 
     #[test]
@@ -3898,12 +4019,12 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
 
         let content = rendered_content(&mut app, 110, 40);
-        assert!(content.contains("> Profile:"), "{content}");
+        assert!(content.contains("▌ Profile:"), "{content}");
         assert!(content.contains("j/k or arrows move"), "{content}");
 
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         let content = rendered_content(&mut app, 110, 40);
-        assert!(content.contains("> GitHub token"), "{content}");
+        assert!(content.contains("▌ GitHub token"), "{content}");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::SettingsToken));
 
@@ -4168,7 +4289,7 @@ mod tests {
         );
         app.installation_method = Some("Homebrew".to_string());
         let text = overview_text(&app);
-        assert!(text.starts_with("BatteryWatts\n------------\n\nNative macOS menu-bar app"));
+        assert!(text.starts_with("BatteryWatts\n\nNative macOS menu-bar app"));
         assert!(text.contains("url: https://github.com/umair-akhtar/BatteryWatts"));
         assert!(text.contains("status: 🟢 enabled"));
         app.disabled = true;
@@ -4493,17 +4614,17 @@ mod tests {
             Some("1.0".to_string()),
         );
         app.latest_version = Some("2.0".to_string());
-        assert_eq!(version_style(&app).fg, Some(Color::Yellow));
+        assert_eq!(version_style(&app).fg, Some(theme::WARNING));
         app.latest_version = Some("1.0".to_string());
-        assert_eq!(version_style(&app).fg, Some(Color::Green));
+        assert_eq!(version_style(&app).fg, Some(theme::SUCCESS));
         app.latest_version = Some("v1.0".to_string());
-        assert_eq!(version_style(&app).fg, Some(Color::Green));
+        assert_eq!(version_style(&app).fg, Some(theme::SUCCESS));
         app.latest_version = Some("1.0.0".to_string());
-        assert_eq!(version_style(&app).fg, Some(Color::Green));
+        assert_eq!(version_style(&app).fg, Some(theme::SUCCESS));
         app.latest_version = Some("0.9".to_string());
-        assert_eq!(version_style(&app).fg, Some(Color::Red));
+        assert_eq!(version_style(&app).fg, Some(theme::DANGER));
         app.disabled = true;
-        assert_eq!(version_style(&app).fg, Some(Color::DarkGray));
+        assert_eq!(version_style(&app).fg, Some(theme::MUTED));
     }
 
     #[test]
@@ -4514,16 +4635,16 @@ mod tests {
             None,
         );
         app.latest_version = Some("1.0".to_string());
-        assert_eq!(version_style(&app).fg, Some(Color::Indexed(250)));
+        assert_eq!(version_style(&app).fg, Some(theme::MUTED));
 
         app.installed_version = Some("1.0".to_string());
         app.latest_version = None;
-        assert_eq!(version_style(&app).fg, Some(Color::Indexed(250)));
+        assert_eq!(version_style(&app).fg, Some(theme::MUTED));
         assert_eq!(latest_label(&app), "?");
 
         app.latest_version = Some("1.0".to_string());
         app.disabled = true;
-        assert_eq!(version_style(&app).fg, Some(Color::DarkGray));
+        assert_eq!(version_style(&app).fg, Some(theme::MUTED));
         assert_eq!(latest_label(&app), "1.0");
 
         let row = app_row(&app, 60, 5, 12);
@@ -5227,7 +5348,7 @@ mod tests {
         ] {
             assert!(content.contains(shortcut), "missing shortcut {shortcut}");
         }
-        assert!(content.contains("| ? for help"));
+        assert!(content.contains("? help"));
         let terminal_area = Rect::new(0, 0, 110, 40);
         let modal_area = content_dialog_area(
             terminal_area,

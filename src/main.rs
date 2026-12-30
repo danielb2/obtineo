@@ -2,6 +2,7 @@ mod actions;
 mod catalog;
 mod checker;
 mod model;
+mod theme;
 mod tui;
 
 fn main() {
