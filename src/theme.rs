@@ -14,23 +14,23 @@ pub const DANGER: Color = Color::Rgb(255, 122, 144);
 pub const INFO: Color = Color::Rgb(147, 197, 253);
 
 pub fn text() -> Style {
-    Style::default().fg(TEXT).bg(BASE)
+    Style::default().fg(TEXT)
 }
 
 pub fn muted() -> Style {
-    Style::default().fg(MUTED).bg(BASE)
+    Style::default().fg(MUTED)
 }
 
 pub fn accent() -> Style {
-    Style::default().fg(ACCENT).bg(BASE)
+    Style::default().fg(ACCENT)
 }
 
 pub fn success() -> Style {
-    Style::default().fg(SUCCESS).bg(BASE)
+    Style::default().fg(SUCCESS)
 }
 
 pub fn warning() -> Style {
-    Style::default().fg(WARNING).bg(BASE)
+    Style::default().fg(WARNING)
 }
 
 pub fn selected() -> Style {
@@ -56,7 +56,7 @@ pub fn panel(title: impl Into<String>) -> Block<'static> {
 
 pub fn command_header(title: impl Into<String>) -> Block<'static> {
     Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
+        .borders(Borders::ALL)
         .border_style(Style::default().fg(ACCENT))
         .style(Style::default().fg(TEXT).bg(BASE))
         .title(title.into())

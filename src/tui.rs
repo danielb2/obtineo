@@ -1879,14 +1879,15 @@ impl TuiApp {
             .iter()
             .filter(|app| app.update_available())
             .count();
-        let header = Paragraph::new(format!(
-            "Obtineo v{}  |  profile: {}  |  {} tracked  |  {update_count} updates available  |  ? help",
+        let header = Paragraph::new(dashboard_header_text(
             env!("CARGO_PKG_VERSION"),
-            self.catalog.active_profile,
-            self.catalog.apps.len()
+            &self.catalog.active_profile,
+            self.catalog.apps.len(),
+            update_count,
+            header_area.width.saturating_sub(2),
         ))
         .style(Style::default().fg(theme::ACCENT))
-        .block(theme::command_header("Obtineo / application release console"));
+        .block(theme::command_header("Obtineo"));
         frame.render_widget(header, header_area);
 
         let sorted_indices = self.sorted_app_indices();
@@ -1949,19 +1950,12 @@ impl TuiApp {
         ]) {
             draw_detail_tab(frame, *tab, title, self.details_tab == details_tab);
         }
-        for bullet_area in details_tab_bullet_rects(details_area) {
-            if bullet_area.width > 0 && bullet_area.height > 0 {
-                frame.render_widget(
-                    Paragraph::new("  ·  ").style(Style::default().fg(theme::MUTED)),
-                    bullet_area,
-                );
-            }
-        }
         let content_area = details_content_area(details_area);
         match (&selected_app, self.details_tab) {
             (Some(app), DetailsTab::Overview) => {
                 frame.render_widget(
                     Paragraph::new(overview_lines(app))
+                        .style(Style::default().bg(theme::PANEL))
                         .wrap(Wrap { trim: false })
                         .scroll((self.detail_scroll, 0)),
                     content_area,
@@ -2735,6 +2729,46 @@ fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
 
 const DETAILS_TAB_HEIGHT: u16 = 1;
 const DETAILS_TAB_TITLES: [&str; 3] = ["overview", "release notes", "logs"];
+
+fn dashboard_header_text(
+    version: &str,
+    profile: &str,
+    tracked: usize,
+    updates: usize,
+    width: u16,
+) -> String {
+    let width = width as usize;
+    let prefix = format!("v{version} · profile: ");
+    let suffix = format!(" · {tracked} tracked · {updates} updates · ? help");
+    let full_fixed_width = prefix.chars().count() + suffix.chars().count();
+    if width > full_fixed_width {
+        let profile_width = width - full_fixed_width;
+        return format!(
+            "{prefix}{}{suffix}",
+            clip_header_text(profile, profile_width)
+        );
+    }
+
+    let compact = format!("v{version} · {updates} updates · ? help");
+    clip_header_text(&compact, width)
+}
+
+fn clip_header_text(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    if width == 1 {
+        return "…".to_string();
+    }
+    text.chars()
+        .take(width - 1)
+        .chain(std::iter::once('…'))
+        .collect()
+}
+
 const SHORTCUT_HELP: &str = "\
 [Ctrl+D] quit from anywhere
 [q] quit
@@ -2749,7 +2783,8 @@ const SHORTCUT_HELP: &str = "\
 [C] check all
 [d] disable
 [?] help
-Tab details
+Tab cycle detail tabs
+Click detail tabs
 [J/K] scroll
 [j/k] navigate";
 
@@ -2758,7 +2793,7 @@ fn details_tab_rects(area: Rect) -> [Rect; 3] {
     let mut offset = 0u16;
     let mut rects = [Rect::new(inner.x, inner.y, 0, DETAILS_TAB_HEIGHT); 3];
     for (index, title) in DETAILS_TAB_TITLES.iter().enumerate() {
-        let width = (title.chars().count() + 4) as u16;
+        let width = (title.chars().count() + 2) as u16;
         rects[index] = clip_rect(
             Rect::new(
                 inner.x.saturating_add(offset),
@@ -2768,20 +2803,9 @@ fn details_tab_rects(area: Rect) -> [Rect; 3] {
             ),
             inner,
         );
-        offset = offset.saturating_add(width).saturating_add(1);
+        offset = offset.saturating_add(width).saturating_add(2);
     }
     rects
-}
-
-fn details_tab_bullet_rects(area: Rect) -> [Rect; 2] {
-    let inner = Block::default().borders(Borders::ALL).inner(area);
-    let tabs = details_tab_rects(area);
-    let mut bullets = [Rect::new(inner.x, inner.y, 0, DETAILS_TAB_HEIGHT); 2];
-    for index in 0..2 {
-        let start = tabs[index].x.saturating_add(tabs[index].width);
-        bullets[index] = clip_rect(Rect::new(start, inner.y, 3, DETAILS_TAB_HEIGHT), inner);
-    }
-    bullets
 }
 
 fn details_content_area(area: Rect) -> Rect {
@@ -2799,17 +2823,22 @@ fn draw_detail_tab(frame: &mut Frame, area: Rect, title: &str, selected: bool) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let style = if selected {
-        theme::selected()
+    let (label, style) = if selected {
+        (
+            format!("[{title}]"),
+            Style::default()
+                .fg(theme::ACCENT)
+                .bg(theme::PANEL)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        )
     } else {
-        Style::default().fg(theme::MUTED)
+        (
+            format!(" {title} "),
+            Style::default().fg(theme::MUTED).bg(theme::PANEL),
+        )
     };
     frame.render_widget(Clear, area);
-    let marker = if selected { "› " } else { "  " };
-    frame.render_widget(
-        Paragraph::new(format!("{marker}{title}")).style(style),
-        area,
-    );
+    frame.render_widget(Paragraph::new(label).style(style), area);
 }
 
 fn markdown_lines(markdown: &str, width: u16) -> Vec<Line<'static>> {
@@ -3564,7 +3593,13 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(content.contains(&format!("Obtineo v{}", env!("CARGO_PKG_VERSION"))));
+        let cells = terminal.backend().buffer().content();
+        assert_eq!(cells[0].symbol(), "┌");
+        assert_eq!(cells[119].symbol(), "┐");
+        assert_eq!(cells[240].symbol(), "└");
+        assert_eq!(cells[359].symbol(), "┘");
+        assert!(content.contains("Obtineo"));
+        assert!(content.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
         assert!(content.contains("profile: macOS"));
         assert!(content.contains("fish-shell"));
         assert!(content.contains("A friendly command line shell."));
@@ -4653,24 +4688,43 @@ mod tests {
         let backend = TestBackend::new(110, 64);
         let mut terminal = Terminal::new(backend).unwrap();
         let terminal_area = Rect::new(0, 0, 110, 64);
-        let (_, _, details_area, _) = dashboard_layout(terminal_area, 80);
+        let (_, _, details_area, _) = dashboard_layout(terminal_area, 50);
         terminal
             .draw(|frame| {
                 for (tab, title) in details_tab_rects(details_area)
                     .into_iter()
                     .zip(DETAILS_TAB_TITLES)
                 {
-                    draw_detail_tab(frame, tab, title, false);
+                    draw_detail_tab(frame, tab, title, title == "overview");
                 }
                 draw_detail_tab(frame, Rect::new(110, 4, 15, 1), "release notes", true);
             })
             .unwrap();
+        let content = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(content.contains("[overview]"));
+        assert!(content.contains("release notes"));
+        assert!(content.contains("logs"));
         for tab in details_tab_rects(Rect::new(0, 0, 20, 10)) {
             assert!(tab.x.saturating_add(tab.width) <= 20);
         }
-        for bullet in details_tab_bullet_rects(Rect::new(0, 0, 20, 10)) {
-            assert!(bullet.x.saturating_add(bullet.width) <= 20);
+    }
+
+    #[test]
+    fn dashboard_header_stays_within_terminal_width() {
+        for width in [1, 8, 24, 48, 120] {
+            let header = dashboard_header_text("0.10.0", "a very long profile name", 12, 3, width);
+            assert!(
+                header.chars().count() <= width as usize,
+                "header exceeded width {width}: {header}"
+            );
         }
+        assert!(dashboard_header_text("0.10.0", "macOS", 12, 3, 120).contains("? help"));
     }
 
     #[test]
@@ -5344,6 +5398,8 @@ mod tests {
             "[C] check all",
             "[d] disable",
             "[?] help",
+            "Tab cycle detail tabs",
+            "Click detail tabs",
         ] {
             assert!(content.contains(shortcut), "missing shortcut {shortcut}");
         }
