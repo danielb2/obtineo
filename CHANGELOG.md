@@ -2,6 +2,16 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.11.0 - 2026-12-30
+
+### Dashboard and navigation
+- Refreshed the dashboard with a cohesive color theme, clearer application details, and more obvious selected detail tabs.
+- Bounded the dashboard header, added guidance for cycling or clicking detail tabs, and provided a prompt for empty catalogs.
+- Kept the resizable application and details panes visually distinct with a consistent seam.
+
+### Installation details
+- Detected APK-installed executable paths from package files instead of unrelated executables found on `PATH`.
+
 ## 0.10.0 - 2026-12-29
 
 ### Fixes
