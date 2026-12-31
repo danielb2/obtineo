@@ -79,7 +79,8 @@ struct ConfigFile {
     github_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     left_panel_percent: Option<u16>,
-    #[serde(default)]
+    // Top-level apps are legacy input only; profiles are the persisted app lists.
+    #[serde(default, skip_serializing)]
     apps: Vec<AppConfig>,
     #[serde(default)]
     profiles: Vec<ProfileConfig>,
@@ -158,6 +159,17 @@ struct AppData {
 
 fn config_from_catalog(catalog: &Catalog) -> ConfigFile {
     let mut profiles = catalog.profiles.clone();
+    if profiles.is_empty() {
+        let name = if catalog.active_profile.is_empty() {
+            system_profile_name()
+        } else {
+            catalog.active_profile.clone()
+        };
+        profiles.push(AppProfile {
+            name,
+            apps: catalog.apps.clone(),
+        });
+    }
     if let Some(active) = profiles
         .iter_mut()
         .find(|profile| profile.name == catalog.active_profile)
@@ -167,7 +179,7 @@ fn config_from_catalog(catalog: &Catalog) -> ConfigFile {
     ConfigFile {
         github_token: catalog.github_token.clone(),
         left_panel_percent: catalog.left_panel_percent,
-        apps: catalog.apps.iter().map(AppConfig::from_app).collect(),
+        apps: Vec::new(),
         profiles: profiles
             .into_iter()
             .map(|profile| ProfileConfig {
@@ -719,7 +731,7 @@ mod tests {
         save_app_data(&metadata_path, &app_data_from_catalog(&catalog)).unwrap();
 
         let config_text = fs::read_to_string(&config_path).unwrap();
-        assert!(config_text.contains("[[apps]]"));
+        assert!(!config_text.contains("[[apps]]"));
         assert!(config_text.contains("github_token"));
         assert!(config_text.contains("left_panel_percent"));
         assert!(!config_text.contains("releaseNotes"));
@@ -762,6 +774,54 @@ mod tests {
             loaded.apps[0].release_notes.as_deref(),
             Some("Release notes")
         );
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn legacy_top_level_apps_are_not_rewritten_into_config() {
+        let directory = scratch_dir("profile-only-config");
+        let config_path = directory.join("config.toml");
+        let metadata_path = directory.join("metadata.toml");
+        std::fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            &config_path,
+            r#"[[apps]]
+id = "legacy"
+name = "legacy"
+url = "https://github.com/owner/legacy"
+
+[[profiles]]
+name = "Linux"
+
+[[profiles.apps]]
+id = "linux"
+name = "linux"
+url = "https://github.com/owner/linux"
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_from_paths(
+            &config_path,
+            &metadata_path,
+            &directory.join("catalog.json"),
+        )
+        .unwrap();
+        let config_text = fs::read_to_string(&config_path).unwrap();
+
+        assert!(!config_text.contains("[[apps]]"));
+        let linux = loaded
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Linux")
+            .unwrap();
+        assert_eq!(linux.apps.len(), 1);
+        assert_eq!(linux.apps[0].name, "linux");
+        assert!(loaded
+            .profiles
+            .iter()
+            .flat_map(|profile| profile.apps.iter())
+            .all(|app| app.name != "legacy"));
         fs::remove_dir_all(directory).ok();
     }
 

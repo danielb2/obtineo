@@ -2,6 +2,12 @@
 
 Notable changes are summarized by release. Versions match repository tags.
 
+## 0.11.2 - 2026-12-31
+
+### Configuration
+- Stopped writing the legacy top-level `[[apps]]` list to `config.toml`; application lists are now stored only in their profiles.
+- Preserved apps when migrating catalogs without profiles so existing application data is not lost.
+
 ## 0.11.1 - 2026-12-30
 
 ### Version detection
